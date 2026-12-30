@@ -20,6 +20,7 @@ are only ever shown as text.
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import ssl
@@ -127,9 +128,9 @@ def _http_json(url: str, body=None):
                 if e.code in (400, 404):  # e.g. a search term the catalog won't take: no results
                     return None
                 raise OnlineError(f"{name} returned an error ({e.code}).")
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:  # the last: cut off part-way
                 raise OnlineError(f"Couldn't reach {name}. Are you online? ({getattr(e, 'reason', e)})")
-            except json.JSONDecodeError:
+            except ValueError:
                 raise OnlineError(f"{name} sent something Blendbook couldn't read.")
         raise OnlineError(f"{name} is busy right now. Try again in a minute.")
 
@@ -148,14 +149,15 @@ def _cached(store, kind: str, url: str):
 
 _DROP = re.compile(r"\b(original mix|extended mix|extended version|radio edit|remastered( \d{4})?|\d{4} remaster|"
                    r"original version|album version|mixed)\b")
-_FEAT = re.compile(r"[\(\[]?\s*\b(feat|ft|featuring|with)\b\.?[^\)\]]*[\)\]]?")
+_FEAT = re.compile(r"[\(\[]?\s*\b(feat|ft|featuring)\b\.?[^\)\]]*[\)\]]?|[\(\[]\s*with\b[^\)\]]*[\)\]]?")
 
 
 def norm(s: str | None) -> str:
-    """Lowercase, no accents, no punctuation, no 'feat. …' and no version words that don't change the music."""
-    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    """Lowercase, no accents, no punctuation, no 'feat. …' and no version words that don't change the music. Letters
+    of every script count: without them all Cyrillic or Japanese titles would look like the same one."""
+    s = "".join(c for c in unicodedata.normalize("NFKD", s or "") if not unicodedata.combining(c)).lower()
     s = _FEAT.sub(" ", s)
-    s = re.sub(r"[^a-z0-9]+", " ", s)
+    s = re.sub(r"[\W_]+", " ", s)
     s = _DROP.sub(" ", s)
     return " ".join(s.split())
 

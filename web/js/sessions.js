@@ -1,4 +1,4 @@
-import { h, clear, api, fmtDate, fmtTime, fmtMinutes, fmtDuration, fmtBpm, fmtBpmRange, stat, flagChip, emptyState } from "./ui.js";
+import { h, clear, api, postJSON, rateBlend, fmtDate, fmtTime, fmtMinutes, fmtDuration, fmtBpm, fmtBpmRange, stat, flagChip, emptyState } from "./ui.js";
 import { coachBox, chartsReady } from "./coach.js";
 import { toast } from "./app.js";
 
@@ -23,8 +23,10 @@ function audioLine(a, onPlay) {
     bits.push(h("span", { class: "chip chip-warn" }, `${a.loudness_step_db > 0 ? "+" : ""}${a.loudness_step_db} dB`));
   return h("div", { class: "chips", style: { marginTop: "6px", alignItems: "center" } },
     h("span", { class: "chip chip-accent" }, "Audio"),
-    bits.length ? bits : h("span", { class: "small muted" }, a.beat_drift === "steady" ? "beats steady, level even" : "level even"),
-    a.at_rec_sec != null && h("button", { class: "btn btn-sm btn-quiet", type: "button",
+    bits.length ? bits : h("span", { class: "small muted" }, a.loudness_step_db == null
+      ? (a.beat_drift === "steady" ? "beats steady" : "not enough sound here to judge")
+      : a.beat_drift === "steady" ? "beats steady, level even" : "level even"),
+    a.at_rec_sec != null && onPlay && h("button", { class: "btn btn-sm btn-quiet", type: "button",
       onclick: (e) => { e.stopPropagation(); onPlay(Math.max(0, a.at_rec_sec - 8)); } }, "▶ Listen"));
 }
 
@@ -94,6 +96,27 @@ export function mountSessions(root, params) {
     ]));
   }
 
+  // ---------- where it was played, and which blends worked ----------
+
+  function venueField(d) {
+    const names = h("datalist", { id: "venueNames" });
+    api("/api/venues").then((r) => clear(names, r.venues.map((v) => h("option", { value: v.name })))).catch(() => {});
+    const input = h("input", { type: "text", list: "venueNames", value: d.venue || "", maxlength: "60", placeholder: "Club, bar, party…", autocomplete: "off",
+      onchange: async () => {
+        try {
+          const r = await postJSON(`/api/sessions/${d.id}/venue`, { venue: input.value });
+          d.venue = input.value = r.venue;
+          toast(r.venue ? `Saved. Plan can now check for tracks you've played at ${r.venue}.` : "Venue removed");
+        } catch (e) { toast(e.message); }
+      } });
+    return h("label", { class: "field venue-field" }, h("span", {}, "Where did you play it?"), input, names);
+  }
+
+  const ratedText = (d) => {
+    const n = d.transitions.filter((t) => t.rating).length;
+    return n ? `${n} of ${d.transitions.length} rated. ` : "";
+  };
+
   let goalsCache = null;
   const goalsReady = api("/api/goals").then((g) => { goalsCache = g.goals; }).catch(() => { goalsCache = []; });
 
@@ -113,8 +136,11 @@ export function mountSessions(root, params) {
     selectedN = null;
     clear(detailEl, h("div", { class: "card" }, h("div", { class: "skeleton" })));
     try {
-      [detail] = await Promise.all([api(`/api/sessions/${id}`), goalsReady]);
+      const [found] = await Promise.all([api(`/api/sessions/${id}`), goalsReady]);
+      if (id !== selectedId) return; // another set was opened meanwhile
+      detail = found;
     } catch (e) {
+      if (id !== selectedId) return;
       clear(detailEl, h("div", { class: "card" }, emptyState("Couldn't load this set", e.message)));
       return;
     }
@@ -141,6 +167,7 @@ export function mountSessions(root, params) {
     const audioEl = d.audio?.audio_url ? h("audio", { controls: true, preload: "metadata", src: d.audio.audio_url, style: { width: "100%", marginTop: "12px" } }) : null;
     seekAudio = audioEl ? (sec) => { audioEl.currentTime = sec; audioEl.play().catch(() => {}); audioEl.scrollIntoView({ block: "nearest" }); } : null;
 
+    const rated = h("span", {}, ratedText(d));
     const transRows = d.transitions.map((t) => {
       const delta = t.bpm_delta_pct;
       return h("tr", { "data-n": t.n + 1, onclick: () => select(t.n + 1) },
@@ -149,7 +176,9 @@ export function mountSessions(root, params) {
           h("div", { class: "track-title", title: t.from.title }, t.from.title),
           h("div", { class: "track-meta", title: t.to.title }, "→ ", t.to.title),
           t.controller && controllerLine(t.controller),
-          t.audio?.in_recording && audioLine(t.audio, (sec) => seekAudio?.(sec))),
+          t.audio?.in_recording && audioLine(t.audio, seekAudio),
+          rateBlend({ session_id: d.id, from: t.from, to: t.to, rating: t.rating,
+            onRated: (r) => { t.rating = r; rated.textContent = ratedText(d); } })),
         h("td", { class: "num" }, `${fmtBpm(t.from.bpm)} → ${fmtBpm(t.to.bpm)}`,
           delta != null && h("div", { class: `small ${delta > 0 ? "delta-up" : delta < 0 ? "delta-down" : "muted"}` }, `${delta > 0 ? "+" : ""}${delta}%`)),
         h("td", {}, h("div", { class: "chips" }, t.flags.filter((f) => f !== "genre_switch").map(flagChip),
@@ -176,9 +205,10 @@ export function mountSessions(root, params) {
             `${d.controller.heavy_bass_blends} of ${d.controller.blends} blends · FLX4`),
           d.controller?.seen && stat("Typical blend", d.controller.median_blend_sec ? `${d.controller.median_blend_sec}s` : "—",
             d.controller.hard_cuts ? `${d.controller.hard_cuts} hard cuts` : "measured on FLX4")),
+        venueField(d),
         goalLine(d)),
 
-      d.observations.length && h("section", { class: "card" },
+      d.observations.length > 0 && h("section", { class: "card" },
         h("div", { class: "card-head" }, h("h2", {}, "What stood out")),
         h("div", { class: "obs" }, d.observations.map((o) => h("div", { class: `obs-item ${o.kind}` },
           h("div", {},
@@ -219,7 +249,7 @@ export function mountSessions(root, params) {
             "No rekordbox keys for these tracks yet. Run Analyze Track on them in rekordbox to turn on harmonic checks."))),
 
       h("section", { class: "card" },
-        h("div", { class: "card-head" }, h("div", {}, h("h2", {}, "Transitions"), h("p", {}, "Select a row to find it on the charts."))),
+        h("div", { class: "card-head" }, h("div", {}, h("h2", {}, "Transitions"), h("p", {}, rated, "Say which blends worked: Live and Plan bring back the good ones and drop the rest. Select a row to find it on the charts."))),
         h("div", { class: "table-wrap" },
           h("table", {},
             h("thead", {}, h("tr", {}, h("th", { class: "num" }, "At"), h("th", {}, "Mix"), h("th", { class: "num" }, "BPM"), h("th", {}, "Notes"))),

@@ -32,11 +32,21 @@ ALLOWED_FILES = {"/m": "m.html", "/m.html": "m.html", "/css/tokens.css": "css/to
                  "/css/app.css": "css/app.css", "/js/mobile.js": "js/mobile.js"}
 
 
+def _same(a: str, b: str) -> bool:
+    # as bytes: compare_digest raises on text that isn't plain ASCII, which anyone can type into the code box
+    return hmac.compare_digest(a.encode("utf-8", "replace"), b.encode())
+
+
+class Server(ThreadingHTTPServer):
+    # how many connections may wait to be picked up. Python's 5 drops requests when a page asks for a lot at once
+    request_queue_size = 128
+
+
 class PhoneMode:
     def __init__(self, library, plan_lookup=None):
         self.library = library
         self.plan_lookup = plan_lookup  # (track_id, played_ids) -> server.plan_context's dict, or None
-        self.server: ThreadingHTTPServer | None = None
+        self.server: Server | None = None
         self.port: int | None = None
         self.code: str | None = None
         self.tokens: set[str] = set()
@@ -66,7 +76,7 @@ class PhoneMode:
                 # another dev server may own the preferred port: take the next free one
                 for port in [*range(PREFERRED_PORT, PREFERRED_PORT + 20), 0]:
                     try:
-                        self.server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+                        self.server = Server(("0.0.0.0", port), Handler)
                         break
                     except OSError:
                         continue
@@ -97,7 +107,7 @@ class PhoneMode:
         with self.lock:
             if not self.code:
                 return None
-            if hmac.compare_digest(str(code or "").strip(), self.code):
+            if _same(str(code or "").strip(), self.code):
                 token = secrets.token_urlsafe(24)
                 self.tokens.add(token)
                 return token
@@ -107,7 +117,7 @@ class PhoneMode:
             return None
 
     def valid(self, token: str | None) -> bool:
-        return bool(token) and any(hmac.compare_digest(token, t) for t in list(self.tokens))
+        return bool(token) and any(_same(token, t) for t in list(self.tokens))
 
     def state(self) -> dict:
         live = self.library.live()

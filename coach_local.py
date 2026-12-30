@@ -58,7 +58,9 @@ def _exit_advice(cur: dict, s: dict) -> str:
     """How to get from the playing track into suggestion s, from the tempo and key gap alone."""
     pct = abs(s.get("bpm_delta_pct") or 0)
     rel = s.get("key_relation")
-    if pct > 8:
+    if s.get("mix") and s["mix"].get("start_sec") is not None:  # rekordbox's phrases say exactly where
+        tip = s["mix"]["text"] + (f" Nudge the tempo {pct:.0f}% before the swap." if pct > 2 else "")
+    elif pct > 8:
         tip = "The tempos are too far apart to ride: cut on the beat, or echo out and bring the new track in clean."
     elif pct > 5:
         tip = (f"The tempos are {pct:.0f}% apart, too far to ride smoothly: loop the last 4 beats of {cur['title']}, "
@@ -132,7 +134,7 @@ def live_answer(question: str, ctx: dict) -> str:
         line = f"You're at **{cur['bpm']:g} BPM**" if cur.get("bpm") else "This track has no BPM in rekordbox"
         if len(path) > 1:
             line += f", from {path[0]:g} at the start (range {min(path):g}–{max(path):g})"
-        tight = [s for s in sugg if abs(s.get("bpm_delta_pct") or 99) <= 2]
+        tight = [s for s in sugg if s.get("bpm_delta_pct") is not None and abs(s["bpm_delta_pct"]) <= 2]
         return stale + line + "." + (f" Easiest tempo matches next:\n{_picks(tight)}" if tight else "")
 
     if _has(q, r"last (blend|transition|mix)", r"how was (that|the|my) (blend|transition|mix)", r"\bthat blend\b"):
@@ -145,7 +147,8 @@ def live_answer(question: str, ctx: dict) -> str:
         lt = rb.get("last_transition")
         if lt:
             flags = ", ".join(f.replace("_", " ") for f in lt.get("flags") or []) or "no problems flagged"
-            out.append(f"{lt['from']['title']} → {lt['to']['title']}: {lt['bpm_delta_pct']:+.1f}% tempo, {flags}.")
+            tempo = f"{lt['bpm_delta_pct']:+.1f}% tempo, " if lt.get("bpm_delta_pct") is not None else ""
+            out.append(f"{lt['from']['title']} → {lt['to']['title']}: {tempo}{flags}.")
         return stale + (" ".join(out) if out else "No blend logged in this set yet.")
 
     if _has(q, r"how('?s| is| am| are)\b.*\b(set|going|doing|i)\b", r"so far", r"\bstatus\b", r"\bsummar"):
@@ -193,9 +196,11 @@ def session_answer(question: str, ctx: dict) -> str:
             lines.append(f"- {len(clean)} of {len(trans)} changes had no tempo or key problems.")
         return "What went well:\n" + "\n".join(lines) if lines else "No clear highlights in the history for this set."
     if _has(q, r"\bbpm\b", r"\btempo\b"):
+        if stats.get("bpm_start") is None:
+            return "None of this set's tracks has a BPM in rekordbox. Run Analyze Track on them to see the tempo here."
+        smooth = f"{stats['smooth_tempo_pct']}% of changes within 3%, " if stats.get("smooth_tempo_pct") is not None else ""
         return (f"Tempo ran {stats.get('bpm_start', 0):g} → {stats.get('bpm_end', 0):g} BPM (range "
-                f"{stats.get('bpm_min', 0):g}–{stats.get('bpm_max', 0):g}), {stats.get('smooth_tempo_pct', 0)}% of "
-                f"changes within 3%, {stats.get('bpm_jumps', 0)} jump(s) over 6%.")
+                f"{stats['bpm_min']:g}–{stats['bpm_max']:g}), {smooth}{stats.get('bpm_jumps', 0)} jump(s) over 6%.")
     if _has(q, r"genre"):
         g = ", ".join(f"{name} ({n})" for name, n in (stats.get("genres") or [])[:5])
         return f"Genres: {g}. {stats.get('genre_switches', 0)} genre switches across {stats.get('track_count', 0)} tracks."

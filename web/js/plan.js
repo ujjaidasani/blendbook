@@ -1,11 +1,13 @@
-import { h, clear, api, postJSON, fmtBpm, fmtDuration, trackLine, emptyState, fmtDate } from "./ui.js";
+import { h, clear, api, postJSON, fmtBpm, fmtDuration, trackLine, emptyState, fmtDate, mixLine } from "./ui.js";
 import { toast } from "./app.js";
 
 const SHAPES = [["warmup", "Warm-up"], ["build", "Build"], ["peak", "Peak"], ["journey", "Journey"], ["cooldown", "Cool-down"]];
 const FRESH = [["none", "Only played"], ["some", "A few new"], ["lots", "Lots new"]];
 
 export function mountPlan(root) {
-  const state = { start: null, length: 12, shape: "warmup", fresh: "some", include: [], plan: null, locked: {} };
+  const state = { start: null, length: 12, shape: "warmup", fresh: "some", include: [], plan: null, locked: {}, venue: "", avoid: false };
+  let gone = false; // the page was left: stop asking the server about it
+  let blendsFor = null; // the running order state.blends belongs to
 
   const startEl = h("div");
   const includeEl = h("div", { class: "chips", style: { marginTop: "8px" } });
@@ -27,6 +29,8 @@ export function mountPlan(root) {
 
   const lengthInput = h("input", { type: "number", min: "4", max: "40", value: "12", "aria-label": "Number of tracks", style: { width: "80px" },
     oninput: () => { state.length = Number(lengthInput.value) || 12; } });
+  const avoidBox = h("input", { type: "checkbox", onchange: () => { state.avoid = avoidBox.checked; } });
+  const venueEl = h("div");
   const buildBtn = h("button", { class: "btn btn-primary", type: "button", onclick: () => build() }, "Build set");
 
   root.append(
@@ -41,12 +45,56 @@ export function mountPlan(root) {
           h("div", { class: "plan-row" }, h("h3", {}, "Tracks"), lengthInput),
           h("div", { class: "plan-row" }, h("h3", {}, "Energy"), seg(SHAPES, "shape")),
           h("div", { class: "plan-row" }, h("h3", {}, "New music"), seg(FRESH, "fresh")),
+          venueEl,
           h("h3", { style: { margin: "16px 0 6px" } }, "Must include (optional)"),
           trackSearch((t) => { if (!state.include.some((x) => x.id === t.id)) state.include.push(t); renderInclude(); }, "Add a track you want in the set…"),
           includeEl,
           h("div", { style: { marginTop: "16px" } }, buildBtn)),
         resultEl),
       h("div", { class: "stack" }, tasteEl, onlineEl, savedEl, keysEl)));
+
+  // Only worth asking once a set has a venue on it: that's what there is to check against
+  async function renderVenues() {
+    let venues;
+    try { ({ venues } = await api("/api/venues")); } catch { return; }
+    if (!venues.length) {
+      clear(venueEl, h("p", { class: "muted small", style: { marginTop: "16px" } },
+        "Playing somewhere again? Add the venue to past sets in Sessions, and Blendbook can spot repeats."));
+      return;
+    }
+    const select = h("select", { "aria-label": "Where you're playing", onchange: () => { state.venue = select.value; avoidRow.hidden = !state.venue; } },
+      h("option", { value: "" }, "Not set"),
+      venues.map((v) => h("option", { value: v.name }, `${v.name} (${v.sets} set${v.sets === 1 ? "" : "s"})`)));
+    const avoidRow = h("label", { class: "switch-row", hidden: true }, avoidBox, h("span", {}, "Leave out tracks I've played there"));
+    clear(venueEl, h("div", { class: "plan-row" }, h("h3", {}, "Playing at"), select), avoidRow);
+  }
+
+  // Where to mix each track into the next. Asked again whenever the order changes.
+  async function loadBlends() {
+    const ids = state.plan.tracks.map((t) => t.id);
+    const order = ids.join();
+    if (order === blendsFor) return;
+    blendsFor = order;
+    try {
+      const { blends } = await postJSON("/api/plan/blends", { track_ids: ids });
+      if (blendsFor !== order) return; // changed again meanwhile
+      state.plan.tracks.forEach((t, i) => { t.mix = i ? blends[i - 1] : null; });
+      renderPlan();
+    } catch { blendsFor = null; }
+  }
+
+  function repeatsNote(p) {
+    const repeats = p.tracks.filter((t) => t.played_here);
+    if (!repeats.length || !p.venue) return null;
+    // your opener, your locks and what you asked for stay in whatever happens, so don't offer to take them out
+    const yours = new Set([p.tracks[0].id, ...Object.values(state.locked), ...state.include.map((t) => t.id)]);
+    const removable = repeats.some((t) => !yours.has(t.id));
+    return h("div", { class: "banner warn", style: { marginBottom: "8px" } }, h("div", {},
+      repeats.length === 1 && repeats[0] === p.tracks[0] ? `You've played your opener at ${p.venue} before.`
+        : `${repeats.length} of these you've already played at ${p.venue}.`,
+      removable && h("div", { style: { marginTop: "8px" } }, h("button", { class: "btn btn-sm", type: "button",
+        onclick: () => { state.avoid = avoidBox.checked = true; build(); } }, "Rebuild without them"))));
+  }
 
   function renderStart() {
     clear(startEl, state.start
@@ -73,7 +121,10 @@ export function mountPlan(root) {
       state.plan = await postJSON("/api/plan", {
         start_id: state.start.id, length: state.length, shape: state.shape, fresh: state.fresh,
         include_ids: state.include.map((t) => t.id), locked: state.locked,
+        venue: state.venue, avoid_repeats: state.avoid,
       });
+      state.plan.venue = state.venue;
+      blendsFor = null;
       renderPlan();
     } catch (e) {
       clear(resultEl, h("div", { class: "card" }, emptyState("Couldn't build a set", e.message)));
@@ -85,17 +136,24 @@ export function mountPlan(root) {
   function renderPlan() {
     const p = state.plan;
     renderOnline();
+    loadBlends();
+    const mixes = p.tracks.filter((t) => t.mix).length;
     const total = p.tracks.reduce((a, t) => a + (t.length || 0), 0);
     const withEnergy = p.tracks.some((t) => t.energy != null);
-    const nameInput = h("input", { type: "text", value: `${SHAPES.find((s) => s[0] === p.shape)?.[1]} from ${p.tracks[0].title}`.slice(0, 80), "aria-label": "Plan name" });
+    const nameInput = h("input", { type: "text", maxlength: "80", "aria-label": "Plan name",
+      value: p.name ?? `${SHAPES.find((s) => s[0] === p.shape)?.[1]} from ${p.tracks[0].title}`.slice(0, 80),
+      oninput: () => { p.name = nameInput.value; } }); // kept: locking or swapping a track draws this again
     clear(resultEl, h("section", { class: "card" },
       h("div", { class: "card-head" },
         h("div", {}, h("h2", {}, `${p.tracks.length} tracks`),
           h("p", {}, `${fmtBpm(p.tracks[0].bpm)} → ${fmtBpm(p.tracks.at(-1).bpm)} BPM · about ${Math.round(total / 60 * 0.75)} min mixed`)),
         h("button", { class: "btn btn-sm", onclick: build }, "Re-roll unlocked")),
       p.warnings.map((w) => h("div", { class: "banner warn", style: { marginBottom: "8px" } }, w)),
+      repeatsNote(p),
       withEnergy && energyStrip(p),
       h("ol", { class: "list" }, p.tracks.map((t, i) => planRow(t, i))),
+      mixes > 0 && mixes < p.tracks.length - 1 && h("p", { class: "muted small", style: { marginTop: "12px" } },
+        `Mix points for ${mixes} of ${p.tracks.length - 1} blends. For the rest, run Analyze Track in rekordbox with Phrase ticked.`),
       h("div", { class: "plan-actions" }, nameInput,
         h("button", { class: "btn btn-primary", onclick: async () => {
           try {
@@ -113,13 +171,15 @@ export function mountPlan(root) {
     return h("li", { style: { flexWrap: "wrap" } },
       h("span", { class: "rank" }, i + 1),
       trackLine(t),
-      h("span", { class: "right" }, energyMeter(t.energy), `${fmtBpm(t.bpm)}`, h("div", { class: "muted" }, t.times_played ? `${t.times_played} sets` : "new")),
+      h("span", { class: "right" }, energyMeter(t.energy), `${fmtBpm(t.bpm)}`, h("div", { class: "muted" }, t.times_played ? `${t.times_played} set${t.times_played === 1 ? "" : "s"}` : "new")),
       i > 0 && h("div", { style: { display: "flex", gap: "4px" } },
         h("button", { class: "btn btn-sm btn-quiet", "aria-pressed": String(locked), title: "Keep this track when re-rolling",
           onclick: () => { if (locked) delete state.locked[i]; else state.locked[i] = t.id; renderPlan(); } }, locked ? "Locked" : "Lock"),
         h("button", { class: "btn btn-sm btn-quiet", onclick: () => showAlternatives(i, altEl) }, "Swap")),
+      t.mix && h("div", { style: { flexBasis: "100%", paddingLeft: "34px" } }, mixLine(t.mix)),
       h("div", { class: "chips", style: { flexBasis: "100%", paddingLeft: "34px" } },
         t.online && h("span", { class: "chip chip-info" }, "Not in your library yet"),
+        t.played_here && h("span", { class: "chip chip-warn" }, `played here ${fmtDate(t.played_here.last + "T12:00:00", { month: "short", day: "numeric", year: "numeric" })}`),
         t.reasons.map((r) => h("span", { class: "chip" }, r)),
         t.online && whereToFind(t)),
       altEl);
@@ -128,9 +188,13 @@ export function mountPlan(root) {
   async function showAlternatives(i, el) {
     if (el.childElementCount) { clear(el); return; }
     const p = state.plan;
-    const { tracks } = await postJSON("/api/plan/alternatives", {
-      prev_id: p.tracks[i - 1].id, target_bpm: p.curve[i], exclude: p.tracks.map((t) => t.id),
-    });
+    let tracks;
+    try {
+      ({ tracks } = await postJSON("/api/plan/alternatives", {
+        prev_id: p.tracks[i - 1].id, target_bpm: p.curve[i], exclude: p.tracks.map((t) => t.id),
+        venue: state.venue, avoid_repeats: state.avoid,
+      }));
+    } catch (e) { toast(e.message); return; }
     clear(el, h("ul", { class: "list", style: { flexBasis: "100%", paddingLeft: "34px" } }, tracks.map((alt) => h("li", {},
       trackLine(alt), h("button", { class: "btn btn-sm", onclick: () => {
         p.tracks[i] = { ...alt, target_bpm: p.curve[i], target_energy: p.energy_curve?.[i], reasons: alt.reasons, times_played: alt.times_played };
@@ -157,7 +221,10 @@ export function mountPlan(root) {
             ? h("button", { class: "btn btn-sm btn-quiet", onclick: () => confirmUnexport(p) }, "Remove from rekordbox")
             : h("button", { class: "btn btn-sm", disabled: data.rekordbox_running, onclick: () => confirmExport(p) }, "Send to rekordbox"),
           h("button", { class: "btn btn-sm btn-quiet", onclick: () => copyText(p.tracks) }, "Copy"),
-          !p.exported_playlist_id && h("button", { class: "btn btn-sm btn-quiet", onclick: async () => { await postJSON(`/api/plans/${p.id}/delete`, {}); loadSaved(); } }, "Delete")))))
+          !p.exported_playlist_id && h("button", { class: "btn btn-sm btn-quiet", onclick: async () => {
+            try { await postJSON(`/api/plans/${p.id}/delete`, {}); } catch (e) { toast(e.message); }
+            loadSaved();
+          } }, "Delete")))))
         : h("p", { class: "muted" }, "Build a set and save it to see it here.")));
   }
 
@@ -192,6 +259,7 @@ export function mountPlan(root) {
   // ---------- find new music online ----------
 
   const dig = { id: null, status: null, step: null, artists_done: 0, artists_total: 0, checked: 0, to_check: 0, tracks: [], error: null, notice: null, unknownOpen: false, mode: null };
+  let asked = 0; // counts digs and searches: only the newest one's answer is shown
   const player = new Audio();
   player.preload = "none";
   let previewing = null; // apple_id playing
@@ -268,6 +336,7 @@ export function mountPlan(root) {
         player.src = t.preview_url;
         await player.play();
       } catch {
+        if (gone || previewing !== t.apple_id) return; // stopped, or switched to another, before it began
         const r = await postJSON("/api/online/preview", { apple_id: t.apple_id });
         t.preview_url = r.preview_url;
         if (previewing !== t.apple_id) return;
@@ -275,7 +344,8 @@ export function mountPlan(root) {
         await player.play();
       }
     } catch (e) {
-      if (previewing === t.apple_id) previewing = null;
+      if (gone || previewing !== t.apple_id) return;
+      previewing = null;
       toast(`Couldn't play a preview: ${e.message}`);
       renderOnline();
     }
@@ -283,6 +353,7 @@ export function mountPlan(root) {
 
   async function startDig() {
     const p = state.plan;
+    const mine = ++asked;
     clearTimeout(timers.dig);
     Object.assign(dig, { id: null, status: "running", step: "Starting", artists_done: 0, artists_total: 0, checked: 0, to_check: 0, tracks: [], error: null, notice: null, unknownOpen: false, mode: "dig" });
     renderOnline();
@@ -290,18 +361,24 @@ export function mountPlan(root) {
       const r = await postJSON("/api/online/dig", {
         track_ids: p.tracks.map((t) => t.id), bpm_min: Math.min(...p.curve), bpm_max: Math.max(...p.curve),
       });
+      if (gone || mine !== asked) return;
       dig.id = r.id;
       pollDig();
     } catch (e) {
+      if (gone || mine !== asked) return;
       Object.assign(dig, { status: "error", error: e.message });
       renderOnline();
     }
   }
 
   async function pollDig() {
+    const { id } = dig;
     try {
-      Object.assign(dig, await api(`/api/online/dig/${dig.id}`));
+      const found = await api(`/api/online/dig/${id}`);
+      if (gone || dig.id !== id) return; // left, or searched for something else meanwhile
+      Object.assign(dig, found);
     } catch (e) {
+      if (gone || dig.id !== id) return;
       Object.assign(dig, { status: "error", error: e.message });
     }
     renderOnline();
@@ -312,13 +389,16 @@ export function mountPlan(root) {
   async function searchOnline() {
     const q = searchInput.value.trim();
     if (q.length < 2) return;
+    const mine = ++asked;
     clearTimeout(timers.dig);
     Object.assign(dig, { id: null, status: "running", step: `Searching for “${q}”`, artists_done: 0, artists_total: 0, checked: 0, to_check: 0, tracks: [], error: null, notice: null, unknownOpen: false, mode: "search" });
     renderOnline();
     try {
       const r = await postJSON("/api/online/search", { q });
+      if (gone || mine !== asked) return;
       Object.assign(dig, { status: "done", tracks: r.tracks, notice: r.notice });
     } catch (e) {
+      if (gone || mine !== asked) return;
       Object.assign(dig, { status: "error", error: e.message });
     }
     renderOnline();
@@ -389,6 +469,7 @@ export function mountPlan(root) {
     clearTimeout(timers.keys);
     let st;
     try { st = await api("/api/online"); } catch { return; }
+    if (gone) return;
     const c = st.coverage;
     const e = st.enrich;
     const pct = Math.round((100 * c.rekordbox_keys) / Math.max(1, c.tracks));
@@ -425,12 +506,14 @@ export function mountPlan(root) {
   }
 
   renderStart();
+  renderVenues();
   renderOnline();
   renderKeys();
   renderTaste();
   loadSaved();
   return {
     destroy() {
+      gone = true;
       clearTimeout(timers.dig);
       clearTimeout(timers.keys);
       player.pause();
@@ -480,7 +563,9 @@ function trackSearch(onPick, placeholder) {
     timer = setTimeout(async () => {
       const q = input.value.trim();
       if (!q) return clear(results);
-      const { tracks } = await api(`/api/search?q=${encodeURIComponent(q)}`);
+      let tracks;
+      try { ({ tracks } = await api(`/api/search?q=${encodeURIComponent(q)}`)); } catch (e) { toast(e.message); return; }
+      if (input.value.trim() !== q) return; // typed on meanwhile: a newer search is on its way
       clear(results, tracks.slice(0, 6).map((t) => h("li", {}, trackLine(t),
         h("button", { class: "btn btn-sm", type: "button", onclick: () => { input.value = ""; clear(results); onPick(t); } }, "Pick"))));
     }, 180);

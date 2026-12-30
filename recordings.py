@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -16,6 +17,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import audio
+import paths
 
 STABLE_SEC = 10
 LOUDNESS_STEP_WARN_DB = 3.0
@@ -24,12 +26,18 @@ MAX_MIC_SEC = 12 * 3600      # longest live-listening session kept
 
 _state = {"busy": None, "last_scan": None, "sizes": {}}
 _lock = threading.Lock()
+_mic_lock = threading.Lock()  # one live-listening save at a time: each one adds to what the last one wrote
 _align_cache: dict = {}
 
 
 def status() -> dict:
     return {"analysing": _state["busy"], "last_scan": _state["last_scan"],
             "folders": [str(d) for d in audio.RECORDING_DIRS]}
+
+
+def _ffmpeg_arrived(error: str) -> bool:
+    """Whether a recording only failed for want of ffmpeg, and it's installed now."""
+    return paths.ffmpeg_help() in error and bool(paths.tool("ffmpeg"))
 
 
 def scan(store) -> int:
@@ -48,7 +56,7 @@ def scan(store) -> int:
             if prev != size or time.time() - mtime < STABLE_SEC:
                 continue
             row = store.recording_by("path", key)
-            if row and (row["features_path"] or row["error"]):
+            if row and (row["features_path"] or (row["error"] and not _ffmpeg_arrived(row["error"]))):
                 continue
             _state["busy"] = path.name
             try:
@@ -60,6 +68,10 @@ def scan(store) -> int:
                           "error": None}
                 if existing:  # same audio, e.g. renamed or moved
                     store.update_recording(existing["id"], path=key, **fields)
+                    if row and row["id"] != existing["id"]:
+                        store.update_recording(row["id"], error="Same audio as another recording.")
+                elif row:  # it failed before, and now it didn't
+                    store.update_recording(row["id"], sha1=res["sha1"], **fields)
                 else:
                     store.add_recording(key, res["sha1"], **fields)
                 done += 1
@@ -91,9 +103,15 @@ def _values(chunk: dict, key: str, lo: float, hi: float) -> list[float]:
 def add_mic_features(store, client_session: str, start_ms: int, chunk: dict) -> dict:
     """Append per-second features captured in the browser (mic / line-in) to a 'mic' recording.
 
-    client_session must already be checked as a plain id ([A-Za-z0-9-]); it becomes part of a file name."""
+    client_session must already be checked as a plain id ([A-Za-z0-9-]); it becomes part of a file name.
+    chunk["at"] is the second the chunk starts at, so one sent twice (a retry, or the page closing) is only kept once."""
     if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", client_session):
         raise ValueError("bad client_session")
+    with _mic_lock:
+        return _add_mic_features(store, client_session, start_ms, chunk)
+
+
+def _add_mic_features(store, client_session: str, start_ms: int, chunk: dict) -> dict:
     key = f"mic:{client_session}"
     audio.FEATURES_DIR.mkdir(parents=True, exist_ok=True)
     fpath = audio.FEATURES_DIR / f"mic-{client_session}.json"
@@ -105,15 +123,20 @@ def add_mic_features(store, client_session: str, start_ms: int, chunk: dict) -> 
                 "silences": [], "tempo": [], "beat_strength": [], "source": "mic"}
     if len(feat["loudness_db"]) >= MAX_MIC_SEC:  # a mic left on for days: stop growing the file
         return {"seconds": len(feat["loudness_db"]), "full": True}
-    feat["loudness_db"] += _values(chunk, "loudness_db", -60.0, 0.0)
+    at = chunk.get("at")
+    have = len(feat["loudness_db"])
+    skip = max(0, have - at) if isinstance(at, int) and not isinstance(at, bool) and at >= 0 else 0
+    feat["loudness_db"] += _values(chunk, "loudness_db", -60.0, 0.0)[skip:]
     for b in ("low", "mid", "high"):
-        feat["bands"][b] += _values(chunk, b, 0.0, 1.0)
+        feat["bands"][b] += _values(chunk, b, 0.0, 1.0)[skip:]
     n = len(feat["loudness_db"])
     for b in ("low", "mid", "high"):  # keep every lane the same length
         feat["bands"][b] = (feat["bands"][b] + [0.0] * n)[:n]
     feat["duration_sec"] = n
     feat["silences"] = _silences(feat["loudness_db"])
-    fpath.write_text(json.dumps(feat))
+    tmp = fpath.with_suffix(".tmp")  # then swapped in whole, so a set page never reads half a file
+    tmp.write_text(json.dumps(feat))
+    os.replace(tmp, fpath)
     start = datetime.fromtimestamp(start_ms / 1000).isoformat(sep=" ", timespec="seconds")
     if row:
         store.update_recording(row["id"], duration_sec=n)
@@ -138,19 +161,32 @@ def _silences(loud: list[float]) -> list[list[int]]:
     return out
 
 
+def _best_recording(recs: list[dict]) -> tuple[dict, dict] | None:
+    """The recording that says most about a set, with its features. Real recordings come before live listening."""
+    for rec in sorted(recs, key=lambda r: (r["kind"] == "file", r["duration_sec"] or 0), reverse=True):
+        try:
+            feat = audio.load_features(rec["features_path"])
+        except (OSError, ValueError):  # moved, deleted or damaged: the set still opens without it
+            continue
+        if rec["kind"] == "mic" and max(feat["loudness_db"], default=-60.0) <= -60.0:
+            continue  # listened to an input the music never reached: that says nothing about the set
+        return rec, feat
+    return None
+
+
 def enrich(detail: dict, store) -> dict:
     """Attach the best recording for this set: per-transition audio checks and audio observations."""
     start = datetime.fromisoformat(detail["started_at"])
     end = datetime.fromisoformat(detail["tracks"][-1]["played_at"]) + timedelta(minutes=5)
     # rekordbox logs a track about a minute after it starts, so the music began before the set's first entry
     recs = store.recordings_between((start - timedelta(seconds=audio.LOG_DELAY_SEC)).isoformat(), end.isoformat())
-    if not recs:
+    best = _best_recording(recs)
+    if not best:
         detail["audio"] = None
         for t in detail["transitions"]:
             t["audio"] = None
         return detail
-    rec = max(recs, key=lambda r: (r["kind"] == "file", r["duration_sec"] or 0))  # prefer real recordings
-    feat = audio.load_features(rec["features_path"])
+    rec, feat = best
     rec_start = datetime.fromisoformat(rec["started_at"])
 
     cache_key = (rec["id"], detail["id"], len(detail["transitions"]))

@@ -8,6 +8,7 @@
 const toDb = (rms) => Math.max(-60, 20 * Math.log10(rms + 1e-9));
 const band01 = (rms) => Math.min(1, Math.max(0, (toDb(rms) + 70) / 60)); // -70 dB → 0, -10 dB → 1
 const SEND_EVERY = 10; // seconds
+const SEND_MAX = 600; // seconds the server takes at once
 const RAW_AUDIO = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
 export const SYSTEM_SOURCE = "system";
 
@@ -20,7 +21,7 @@ export async function audioInputs() {
 
 // Ask for mic access once so every input (BlackHole, line-in) shows up by name.
 export async function unlockInputs() {
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: RAW_AUDIO });
   stream.getTracks().forEach((t) => t.stop());
   return audioInputs();
 }
@@ -46,7 +47,18 @@ export async function startListening({ source = "", onLevel, onError, onEnded } 
     throw new Error("Live listening needs Chrome or Edge.");
   }
   const stream = await openSource(source);
-  const ctx = new AudioContext();
+  try {
+    return await measure(stream, { onLevel, onError, onEnded });
+  } catch (e) {
+    stream.getTracks().forEach((t) => t.stop()); // don't leave the mic or the capture running with nothing using it
+    throw e;
+  }
+}
+
+async function measure(stream, { onLevel, onError, onEnded }) {
+  // Measuring needs no speaker. A plain AudioContext opens its own low-latency stream on the default output even when
+  // it only plays silence, and a Bluetooth speaker already playing the set can distort when a second stream joins in.
+  const ctx = new AudioContext({ sinkId: { type: "none" }, latencyHint: "playback" });
   await ctx.audioWorklet.addModule(new URL("./meter-worklet.js", import.meta.url));
 
   const src = ctx.createMediaStreamSource(stream);
@@ -66,46 +78,64 @@ export async function startListening({ source = "", onLevel, onError, onEnded } 
 
   const session = (crypto.randomUUID?.() || String(Date.now()));
   const startMs = Date.now();
-  let buf = { loudness_db: [], low: [], mid: [], high: [] };
+  const unsaved = []; // [loudness, low, mid, high] per second, kept until the server has them
+  let saved = 0; // seconds the server has
+  let sending = null;
+  let failed = false;
   let seconds = 0;
   let silentFor = 0; // seconds of exact digital silence: nothing at all is reaching the capture
 
-  const send = async (final = false) => {
-    if (!buf.loudness_db.length) return;
-    const body = JSON.stringify({ client_session: session, start_ms: startMs, ...buf });
-    buf = { loudness_db: [], low: [], mid: [], high: [] };
-    try {
-      if (final && navigator.sendBeacon) navigator.sendBeacon("/api/listen", new Blob([body], { type: "application/json" }));
-      else await fetch("/api/listen", { method: "POST", headers: { "Content-Type": "application/json" }, body });
-    } catch (e) {
-      onError?.("Couldn't save the last few seconds of listening.");
-    }
+  const chunk = () => {
+    const rows = unsaved.slice(0, SEND_MAX);
+    const lane = (i) => rows.map((r) => r[i]);
+    return { count: rows.length, body: JSON.stringify({ client_session: session, start_ms: startMs, at: saved,
+      loudness_db: lane(0), low: lane(1), mid: lane(2), high: lane(3) }) };
+  };
+
+  // One at a time, and a failed one is sent again with the next: a lost chunk would shift everything after it
+  const send = () => {
+    sending ??= (async () => {
+      const { count, body } = chunk();
+      if (!count) return;
+      try {
+        const res = await fetch("/api/listen", { method: "POST", headers: { "Content-Type": "application/json" }, body });
+        if (!res.ok) throw new Error(res.status);
+        unsaved.splice(0, count);
+        saved += count;
+        if (failed) onError?.(null); // take back the warning below, not anything else on show
+        failed = false;
+      } catch {
+        failed = true;
+        onError?.("Couldn't save the last few seconds of listening. Trying again shortly.");
+      }
+    })().finally(() => { sending = null; });
+    return sending;
   };
 
   meter.port.onmessage = ({ data: [full, l, m, hi] }) => {
     const db = toDb(full);
-    buf.loudness_db.push(Math.round(db * 10) / 10);
-    buf.low.push(Math.round(band01(l) * 100) / 100);
-    buf.mid.push(Math.round(band01(m) * 100) / 100);
-    buf.high.push(Math.round(band01(hi) * 100) / 100);
+    unsaved.push([Math.round(db * 10) / 10, ...[l, m, hi].map((v) => Math.round(band01(v) * 100) / 100)]);
     seconds += 1;
     silentFor = full === 0 ? silentFor + 1 : 0;
     onLevel?.({ db, seconds, silentFor });
-    if (buf.loudness_db.length >= SEND_EVERY) send();
+    if (seconds % SEND_EVERY === 0) send();
   };
 
   // "Stop sharing" in Chrome's bar, or the mic unplugged
   stream.getAudioTracks()[0]?.addEventListener("ended", () => onEnded?.());
 
-  const onHide = () => send(true);
+  const onHide = () => {
+    if (unsaved.length) navigator.sendBeacon?.("/api/listen", new Blob([chunk().body], { type: "application/json" }));
+  };
   addEventListener("pagehide", onHide);
 
   return {
     async stop() {
       removeEventListener("pagehide", onHide);
-      await send();
       stream.getTracks().forEach((t) => t.stop());
       await ctx.close();
+      await sending; // one may be on its way already
+      await send();
     },
   };
 }

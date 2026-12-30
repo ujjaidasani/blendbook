@@ -35,7 +35,19 @@ def is_blendbook(port: int) -> bool:
 
 
 def port_free(port: int) -> bool:
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.settimeout(1)
+                if s.connect_ex((host, port)) == 0:  # another app answers there
+                    return False
+        except OSError:  # no IPv6 on this computer
+            pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if not paths.IS_WINDOWS:
+            # just after quitting, the old connections hold the port for a while. Take it back anyway: on another port
+            # the browser would have none of what it saved, like a learned controller
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("127.0.0.1", port))
             return True
@@ -117,7 +129,7 @@ def main() -> None:
     import server  # opens the database: only once we know we're the one running
 
     def open_when_ready():
-        for _ in range(60):
+        for _ in range(600):  # the first start after a restart can be slow: the computer is reading everything from disk
             if is_blendbook(port):
                 open_browser(f"http://localhost:{port}")
                 return

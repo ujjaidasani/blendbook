@@ -610,10 +610,10 @@ class PlansWithOnlineTracks(OnlineTestCase):
         import http.client
         import threading
         if not hasattr(PlansWithOnlineTracks, "httpd"):
-            PlansWithOnlineTracks.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+            PlansWithOnlineTracks.httpd = server.Server(("127.0.0.1", 0), server.Handler)
             threading.Thread(target=PlansWithOnlineTracks.httpd.serve_forever, daemon=True).start()
         port = PlansWithOnlineTracks.httpd.server_address[1]
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)  # the first request loads pyrekordbox
         conn.request(method, path, body=json.dumps(body) if body is not None else None,
                      headers={"Host": f"localhost:{port}", "Content-Type": "application/json"})
         res = conn.getresponse()

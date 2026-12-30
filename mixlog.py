@@ -131,7 +131,7 @@ def _observations(detail: dict, s: dict) -> list[dict]:
     if s["median_blend_sec"] and n >= 3:
         kind = "good" if 16 <= s["median_blend_sec"] <= 90 else "info"
         obs.append({"kind": kind, "title": f"Typical blend: {s['median_blend_sec']}s",
-                    "detail": f"Measured from your FLX4 across {n} blends"
+                    "detail": f"Measured from your controller across {n} blends"
                               + (f", plus {s['hard_cuts']} hard cut{'s' if s['hard_cuts'] != 1 else ''}." if s["hard_cuts"] else "."),
                     "at_n": None, "source": "controller"})
     if not s["heavy_bass_blends"] and n >= 3:

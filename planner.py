@@ -74,17 +74,22 @@ def energy_fit(prev: float | None, energy: float | None, target: float) -> tuple
 
 
 def plan_set(lib, start_id: str, length: int = 12, shape: str = "warmup", include_ids: list[str] | None = None,
-             fresh: str = "some", locked: dict[int, str] | None = None) -> dict:
+             fresh: str = "some", locked: dict[int, str] | None = None, avoid: set[str] | None = None) -> dict:
     """Beam search over the library. Each step is scored like the live suggester (your past transitions,
     tempo fit, genre), against a target tempo curve, with penalties for repeating artists and a small nudge
-    along the shape's energy curve where both tracks have energy data."""
+    along the shape's energy curve where both tracks have energy data. Tracks in `avoid` are left out unless you opened
+    with them, locked them or asked for them."""
     start = lib.track(start_id)
     if not start or not start.get("bpm"):
         raise ValueError("Pick an opening track that has a BPM.")
     length = max(3, min(40, int(length)))
     include = [i for i in (include_ids or []) if lib.track(i) and i != start_id]
     # locked tracks can be online ones you added (not in rekordbox yet): they keep their slot on a re-roll
-    locked = {int(k): v for k, v in (locked or {}).items() if lib.track(v) and 0 < int(k) < length}
+    slots, locked = locked or {}, {}
+    for k, v in slots.items():
+        # a track plays once: a lock on the opener, or a second lock on the same track, would leave a slot nothing can fill
+        if lib.track(v) and 0 < int(k) < length and v != start_id and v not in locked.values():
+            locked[int(k)] = v
     curve = target_curve(start["bpm"], length, shape)
     ecurve = energy_curve(length, shape)
     fresh_bonus = FRESH_BONUS.get(fresh, 4.0)
@@ -104,7 +109,7 @@ def plan_set(lib, start_id: str, length: int = 12, shape: str = "warmup", includ
                 nxt.append((score, ids + [tid], reasons + [["added from online" if tid.startswith("web:") else "locked by you"]]))
                 continue
             recent_genres = [lib.track(t)["genre"] for t in ids[-4:]]
-            cands = lib.suggest(ids[-1], exclude=used | set(locked.values()), recent_genres=recent_genres,
+            cands = lib.suggest(ids[-1], exclude=used | set(locked.values()) | (avoid or set()), recent_genres=recent_genres,
                                 limit=CANDIDATES * 3, target_bpm=curve[i])
             cands += [_must_include_candidate(lib, ids[-1], t, curve[i]) for t in include if t not in used]
             prev = lib.track(ids[-1])
@@ -205,6 +210,8 @@ def rekordbox_running() -> bool:
             return "rekordbox.exe" in out.lower()
         return subprocess.run(["pgrep", "-if", "rekordbox.app/Contents/MacOS"], capture_output=True,
                               timeout=5).returncode == 0
+    except subprocess.TimeoutExpired:  # too busy to tell: don't risk writing to a library that's open
+        return True
     except Exception:
         return False
 

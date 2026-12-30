@@ -162,7 +162,7 @@ export function createFlx4Monitor(handlers = {}) {
 
   /** @type {null | {
    *   startedAt: number, from: 1|2, to: 1|2, elapsedSec: number,
-   *   bassOverlapSec: number, eqMoves: number, lastTick: number,
+   *   bassOverlapSec: number, eqMoves: number, lastTick: number, lowsUp: boolean,
    *   lowAtStart: Record<number, number>, warnedNoEq: boolean
    * }} */
   let transition = null;
@@ -271,8 +271,12 @@ export function createFlx4Monitor(handlers = {}) {
     return d.playing && d.fader > AUDIBLE_MIN && crossfaderGain(deck, crossfader) > AUDIBLE_MIN;
   }
 
+  function lowsUp() {
+    return decks[1].eq.low > BASS_LOW && decks[2].eq.low > BASS_LOW;
+  }
+
   function bassHot() {
-    return bothAudible && decks[1].eq.low > BASS_LOW && decks[2].eq.low > BASS_LOW;
+    return bothAudible && lowsUp();
   }
 
   function accumulate(now) {
@@ -280,9 +284,10 @@ export function createFlx4Monitor(handlers = {}) {
     const dt = (now - transition.lastTick) / 1000;
     transition.lastTick = now;
     transition.elapsedSec = (now - transition.startedAt) / 1000;
-    if (dt > 0 && dt < 2 && decks[1].eq.low > BASS_LOW && decks[2].eq.low > BASS_LOW) {
-      transition.bassOverlapSec += dt;
-    }
+    // how the LOWs stood since the last tick, not how they stand now. With this window behind rekordbox the browser may
+    // only tick once a minute, so the last tick can be a while ago
+    if (dt > 0 && transition.lowsUp) transition.bassOverlapSec += dt;
+    transition.lowsUp = lowsUp();
     if (!transition.warnedNoEq && transition.elapsedSec > NO_EQ_MS / 1000 && transition.eqMoves === 0) {
       transition.warnedNoEq = true;
       queue({
@@ -325,6 +330,7 @@ export function createFlx4Monitor(handlers = {}) {
       bassOverlapSec: 0,
       eqMoves: 0,
       lastTick: now,
+      lowsUp: lowsUp(),
       lowAtStart: { 1: decks[1].eq.low, 2: decks[2].eq.low },
       warnedNoEq: false,
     };

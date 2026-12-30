@@ -7,6 +7,7 @@ Run with the project venv (pyrekordbox + anthropic):  .venv/bin/python server.py
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from collections import Counter
 from datetime import datetime, timedelta
@@ -16,7 +17,7 @@ import re
 import threading
 import time
 import traceback
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -31,10 +32,11 @@ import goals as goals_mod
 import mixlog
 import online
 import planner
+import practice
 import recordings
 import security
 import updates
-from phone import PhoneMode
+from phone import PhoneMode, Server
 from db import Store
 from rb import LIVE_WINDOW_SEC, RekordboxLibrary
 
@@ -42,9 +44,14 @@ WEB_DIR = paths.WEB_DIR
 CONFIG_PATH = paths.CONFIG_PATH
 PORT = int(os.environ.get("PORT", "8080"))
 MODEL = "claude-opus-5-5"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 library = RekordboxLibrary()
+library_ready = threading.Event()  # cleared while serve() loads the library behind the first page
+library_ready.set()
+LOAD_WAIT_SEC = 300
+# Answered while the library is still loading; everything else waits for it.
+NO_LIBRARY_NEEDED = ("/api/status", "/api/quit", "/api/update", "/api/settings", "/api/mixlog", "/api/mixer-state")
 store = Store()
 phone = PhoneMode(library, plan_lookup=lambda track_id, played: plan_context(track_id, played))
 MAX_BODY = 2_000_000
@@ -80,7 +87,7 @@ def num(value, default=None, lo=-math.inf, hi=math.inf) -> float | None:
         return default
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return min(hi, max(lo, v)) if math.isfinite(v) else default
 
@@ -98,7 +105,64 @@ def session_detail(session_id: str) -> dict | None:
     detail = library.session_detail(session_id)
     if not detail:
         return None
-    return recordings.enrich(mixlog.enrich(detail, store), store)
+    detail = recordings.enrich(mixlog.enrich(detail, store), store)
+    ratings = store.session_ratings(session_id)
+    for t in detail["transitions"]:
+        t["rating"] = ratings.get((t["from"]["id"], t["to"]["id"]))
+    detail["venue"] = store.venues().get(session_id)
+    return detail
+
+
+def audio_features(rec: dict) -> dict:
+    return recordings.audio.load_features(rec["features_path"])
+
+
+def refresh_ratings() -> None:
+    library.ratings = store.blend_ratings()
+
+
+def venue_list() -> list[dict]:
+    """Every venue you've put on a set, most recently played first."""
+    played: dict[str, dict] = {}
+    venues = store.venues()
+    for s in library.sessions:  # oldest first
+        if s["id"] in venues:
+            v = played.setdefault(venues[s["id"]], {"name": venues[s["id"]], "sets": 0, "last": None})
+            v.update(sets=v["sets"] + 1, last=s["started_at"].date().isoformat())
+    return sorted(played.values(), key=lambda v: v["last"], reverse=True)
+
+
+def songs_played_at(venue: str) -> dict[tuple, dict]:
+    if not venue:
+        return {}
+    return library.played_at({s for s, v in store.venues().items() if v.casefold() == venue.casefold()})
+
+
+def mark_played_here(tracks: list[dict], here: dict[tuple, dict]) -> list[dict]:
+    for t in tracks:
+        t["played_here"] = here.get(library.song(t["id"]))
+    return tracks
+
+
+def practice_progress(from_id: str, to_id: str) -> dict:
+    attempts = store.attempts()
+    return {"progress": practice.progress([a for a in attempts if (a["from_id"], a["to_id"]) == (from_id, to_id)]),
+            "summary": practice.summary(attempts)}
+
+
+def practice_view() -> dict:
+    attempts = store.attempts()
+    by_pair: dict[tuple, list[dict]] = {}
+    for a in attempts:
+        by_pair.setdefault((a["from_id"], a["to_id"]), []).append(a)
+    recent = [session_detail(s["id"]) for s in reversed(library.sessions[-practice.RECENT_SETS:])]
+    focus = next((g["metric"] for g in store.goals() if g["focus"]), None)
+    drills = practice.drills(recent, library.signature_transitions(), by_pair, focus)
+    for d in drills:
+        d.update({"from": library._brief(d["from_id"]), "to": library._brief(d["to_id"]),
+                  "mix": library.blend(d["from_id"], d["to_id"])})
+    return {"drills": drills, "summary": practice.summary(attempts), "nailed_at": practice.NAILED,
+            "clean": {"min_sec": practice.CLEAN_MIN_SEC, "max_bass_sec": practice.CLEAN_MAX_BASS_SEC}}
 
 
 def plan_context(track_id: str | None, played: list[str]) -> dict | None:
@@ -126,6 +190,7 @@ def plan_context(track_id: str | None, played: list[str]) -> dict | None:
     def brief(tid):
         t = with_links(library._brief(tid))
         t["bpm_delta_pct"] = round(100 * (t["bpm"] - cur_bpm) / cur_bpm, 1) if t["bpm"] and cur_bpm else None
+        t["mix"] = library.blend(track_id, tid)
         return t
 
     return {"plan_id": p["id"], "name": p["name"], "position": i + 1, "length": len(ids),
@@ -224,11 +289,18 @@ def online_status() -> dict:
                          "checked": sum(1 for t in music if t["id"] in checked and checked[t["id"]]["status"] != "error")}}
 
 
+# Held from reading the settings to saving them, so two changes at once both stick. Reading takes it too: Windows won't
+# swap in a new file while the old one is open.
+_config_lock = threading.RLock()
+
+
 def load_config() -> dict:
     try:
-        return json.loads(CONFIG_PATH.read_text())
+        with _config_lock:
+            cfg = json.loads(CONFIG_PATH.read_text())
     except Exception:
         return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def save_config(cfg: dict) -> None:
@@ -240,6 +312,19 @@ def save_config(cfg: dict) -> None:
         json.dump(cfg, f)
     os.chmod(tmp, 0o600)
     os.replace(tmp, CONFIG_PATH)
+
+
+def update_status() -> dict:
+    """The newer version, if checks are on, and whether now is a good moment for the popup: not after "Later", not
+    during a set, and not before the library is read, when a set could be running without Blendbook knowing yet."""
+    cfg = load_config()
+    enabled = bool(cfg.get("check_updates"))
+    update = updates.check(VERSION) if enabled else None
+    good_moment = library_ready.is_set() and not library.set_running()
+    # "ask": nobody has said yes or no to these checks yet, so the page asks, once
+    return {"enabled": enabled, "ask": "check_updates" not in cfg and good_moment, "update": update, "current": VERSION,
+            "install": updates.install_kind(), "popup": bool(update) and good_moment
+            and not updates.put_off(cfg.get("update_later"), update["version"])}
 
 
 def valid_rekordbox_folder(path: str) -> Path:
@@ -274,12 +359,19 @@ def apply_saved_folder() -> None:
         library.rb_dir = Path(saved)
 
 
+def ai_ready() -> bool:
+    """Whether the coach can use Claude. Doesn't import the SDK: the page asks this first thing, and loading the SDK
+    from a cold disk can take many seconds."""
+    has_key = load_config().get("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+    return bool(has_key) and importlib.util.find_spec("anthropic") is not None
+
+
 def anthropic_client():
     """Return an Anthropic client if any credential is available, else None."""
-    try:
-        import anthropic
-    except ImportError:
+    if not ai_ready():
         return None
+    import anthropic
+
     key = load_config().get("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY")
     if key:
         return anthropic.Anthropic(api_key=key)
@@ -333,6 +425,11 @@ def coach_answer(question: str, context: dict, scope: str) -> dict:
     except anthropic.APIConnectionError:
         return {"source": "local", "answer": coach_local.answer(question, context, scope),
                 "warning": "Couldn't reach Claude (offline?). Using the built-in coach."}
+    except anthropic.AnthropicError:
+        resp = None
+    if not isinstance(getattr(resp, "content", None), list):  # not Claude at all, e.g. a venue Wi-Fi's sign-in page
+        return {"source": "local", "answer": coach_local.answer(question, context, scope),
+                "warning": "Claude's answer couldn't be read. Using the built-in coach."}
     if resp.stop_reason == "refusal":
         return {"source": "local", "answer": coach_local.answer(question, context, scope)}
     text = "".join(b.text for b in resp.content if b.type == "text").strip()
@@ -388,6 +485,9 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _run(self, route):
         try:
+            path = urlparse(self.path).path
+            if path.startswith("/api/") and path not in NO_LIBRARY_NEEDED and not library_ready.wait(LOAD_WAIT_SEC):
+                return self._json({"error": "Blendbook is still reading your rekordbox library. Try again in a moment."}, 503)
             route()
         except BadRequest as e:
             self._json({"error": str(e)}, 400)
@@ -422,9 +522,16 @@ class Handler(SimpleHTTPRequestHandler):
         if length > MAX_BODY:
             raise BadRequest("Request too large")
         try:
-            payload = json.loads(self.rfile.read(length) or b"{}")
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            # numbers too long for the database become floats, which every check already handles
+            payload = json.loads(self.rfile.read(length) or b"{}",
+                                 parse_int=lambda s: int(s) if len(s) < 19 else float(s))
+        except (ValueError, RecursionError):
             raise BadRequest("Invalid JSON")
+        try:
+            text = json.dumps(payload, ensure_ascii=False)
+            text.encode()
+        except UnicodeEncodeError:  # half an emoji, e.g. from a name cut to length: it can't be saved as text
+            payload = json.loads(re.sub("[\ud800-\udfff]", "\ufffd", text))
         if not isinstance(payload, dict):
             raise BadRequest("Expected a JSON object")
         return payload
@@ -477,12 +584,15 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _get(self):
         url = urlparse(self.path)
+        if "%00" in url.path:
+            return self._json({"error": "Not found"}, 404)
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         path = url.path
 
         if path == "/api/status":
             st = library.status()
-            st["ai"] = "claude" if anthropic_client() else "local"
+            st["loading"] = not library_ready.is_set()
+            st["ai"] = "claude" if ai_ready() else "local"
             st.update(version=VERSION, data_dir=str(paths.DATA_DIR), recordings_dir=str(paths.RECORDINGS_DIR),
                       platform="windows" if paths.IS_WINDOWS else "mac" if paths.IS_MAC else "other")
             return self._json(st)
@@ -506,12 +616,10 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/online":
             return self._json(online_status())
         if path == "/api/update":
-            cfg = load_config()
-            return self._json({"enabled": bool(cfg.get("check_updates")),
-                               "update": updates.check(VERSION) if cfg.get("check_updates") else None})
+            return self._json(update_status())
         if path == "/api/diagnostics":
             return self._json({"text": diagnostics.report(
-                VERSION, library.status(), online_status(), ai=bool(anthropic_client()))})
+                VERSION, library.status(), online_status(), ai=ai_ready())})
         m = re.fullmatch(r"/api/online/dig/([0-9a-f]{1,32})", path)
         if m:
             job = dig_jobs.get(m.group(1))
@@ -529,13 +637,16 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(goals_mod.digest(all_details(since=datetime.now() - timedelta(days=14)), store.goals()))
         if path == "/api/recordings":
             return self._json({"recordings": store.recordings(), **recordings.status()})
-        m = re.fullmatch(r"/api/recordings/(\d+)/(features|audio)", path)
+        m = re.fullmatch(r"/api/recordings/(\d{1,15})/(features|audio)", path)
         if m:
             rec = store.recording(int(m.group(1)))
             if not rec or not rec["features_path"]:
                 return self._json({"error": "Recording not found"}, 404)
             if m.group(2) == "features":
-                return self._json(json.loads(Path(rec["features_path"]).read_text()))
+                try:
+                    return self._json(audio_features(rec))
+                except (OSError, ValueError):
+                    return self._json({"error": "This recording's analysis is missing"}, 404)
             return self._send_file_range(Path(rec["path"]))
         if path == "/api/mixlog/status":
             return self._json(store.mix_log_status())
@@ -543,12 +654,19 @@ class Handler(SimpleHTTPRequestHandler):
         if m:
             detail = session_detail(m.group(1))
             return self._json(detail) if detail else self._json({"error": "Session not found"}, 404)
+        if path == "/api/venues":
+            return self._json({"venues": venue_list()})
+        if path == "/api/practice":
+            return self._json(practice_view())
         if path == "/api/insights":
-            return self._json(library.insights())
+            return self._json({**library.insights(), "suggestion_check": library.suggestion_check()})
         if path == "/api/live":
             live = library.live(direction=q.get("direction", "hold"))
             if live.get("active"):
                 live["plan"] = plan_context(live["now_playing"]["id"], live["session"]["played_ids"])
+                last = live["last_transition"]
+                if last:
+                    last["rating"] = store.session_ratings(live["session"]["id"]).get((last["from"]["id"], last["to"]["id"]))
             return self._json({**live, "phone_enabled": phone.enabled})
         if path == "/api/phone":
             return self._json(phone.status())
@@ -556,7 +674,8 @@ class Handler(SimpleHTTPRequestHandler):
             played = current_set_ids()
             exclude = set(filter(None, q.get("exclude", "").split(","))) | set(played)
             track_id = q.get("track_id", "")
-            return self._json({"suggestions": library.suggest(track_id, exclude=exclude, direction=q.get("direction", "hold")),
+            found = library.suggest(track_id, exclude=exclude, direction=q.get("direction", "hold"))
+            return self._json({"suggestions": library.with_blends(track_id, found), "mix_out": library.mix_points(track_id),
                                "plan": plan_context(track_id, played)})
         if path == "/api/search":
             return self._json({"tracks": library.search(q.get("q", ""))})
@@ -568,17 +687,20 @@ class Handler(SimpleHTTPRequestHandler):
         payload = self._read_json()
 
         if self.path == "/api/rekordbox/folder":
-            cfg = load_config()
             if payload.get("reset"):
-                cfg.pop("rekordbox_dir", None)
                 folder = paths.RB_DIR
             else:
                 chosen = text_field(payload, "path", 1000) or pick_folder()
                 if not chosen:
                     return self._json({"cancelled": True})
                 folder = valid_rekordbox_folder(chosen)
-                cfg["rekordbox_dir"] = str(folder)
-            save_config(cfg)
+            with _config_lock:
+                cfg = load_config()
+                if payload.get("reset"):
+                    cfg.pop("rekordbox_dir", None)
+                else:
+                    cfg["rekordbox_dir"] = str(folder)
+                save_config(cfg)
             library.use_folder(folder)
             refresh_online()
             return self._json(library.status())
@@ -606,21 +728,65 @@ class Handler(SimpleHTTPRequestHandler):
                 context = library.insights()
             return self._json(coach_answer(question, context, scope))
 
+        if self.path == "/api/blends/rate":
+            sid, a, b = (text_field(payload, k, 40) for k in ("session_id", "from_id", "to_id"))
+            rating = payload.get("rating")
+            if isinstance(rating, bool) or rating not in (1, 0, -1):
+                return self._json({"error": "Rating should be 1 (worked), -1 (didn't) or 0 (not rated)"}, 400)
+            detail = library.session_detail(sid)
+            if not detail or not any((t["from"]["id"], t["to"]["id"]) == (a, b) for t in detail["transitions"]):
+                return self._json({"error": "That blend isn't in this set"}, 404)
+            store.rate_blend(sid, a, b, rating)
+            refresh_ratings()
+            return self._json({"rating": rating or None})
+        m = re.fullmatch(r"/api/sessions/(\w+)/venue", self.path)
+        if m:
+            if not any(s["id"] == m.group(1) for s in library.sessions):
+                return self._json({"error": "Session not found"}, 404)
+            return self._json({"venue": store.set_venue(m.group(1), " ".join(text_field(payload, "venue", 60).split()))})
+        if self.path == "/api/practice/attempt":
+            a, b = text_field(payload, "from_id", 40), text_field(payload, "to_id", 40)
+            if a not in library.tracks or b not in library.tracks:
+                return self._json({"error": "Track not found"}, 404)
+            if payload.get("source") == "controller":
+                dur, bass = num(payload.get("duration_sec"), None, 0, 3600), num(payload.get("bass_overlap_sec"), None, 0, 3600)
+                if dur is None or bass is None:
+                    return self._json({"error": "Expected duration_sec and bass_overlap_sec"}, 400)
+                ok = practice.is_clean(dur, bass)
+                aid = store.add_attempt(a, b, ok, "controller", dur, bass, int(num(payload.get("eq_moves"), 0, 0, 100_000)))
+            else:
+                ok = payload.get("ok") is True
+                aid = store.add_attempt(a, b, ok, "self")
+            return self._json({"id": aid, "ok": ok, **practice_progress(a, b)})
+        m = re.fullmatch(r"/api/practice/attempt/(\d{1,15})/undo", self.path)
+        if m:
+            ok = store.delete_attempt(int(m.group(1)))
+            return self._json({"ok": ok}, 200 if ok else 404)
+
         if self.path == "/api/plan":
             locked = payload.get("locked")
+            here = songs_played_at(text_field(payload, "venue", 60))
+            avoid = {i for i in library.tracks if library.song(i) in here} if here and payload.get("avoid_repeats") is True else None
             try:
                 result = planner.plan_set(
                     library, text_field(payload, "start_id", 40), int(num(payload.get("length"), 12, 3, 40)),
                     text_field(payload, "shape", 20) or "warmup", id_list(payload, "include_ids"),
                     text_field(payload, "fresh", 20) or "some",
-                    {str(k): str(v) for k, v in locked.items()} if isinstance(locked, dict) else {})
+                    {str(k): str(v) for k, v in locked.items()} if isinstance(locked, dict) else {}, avoid)
             except ValueError as e:
                 return self._json({"error": str(e)}, 400)
+            mark_played_here(result["tracks"], here)
             return self._json(result)
+        if self.path == "/api/plan/blends":  # after a swap, a lock or an added track, only the mix points change
+            ids = id_list(payload, "track_ids")
+            return self._json({"blends": [library.blend(a, b) for a, b in zip(ids, ids[1:])]})
         if self.path == "/api/plan/alternatives":
-            return self._json({"tracks": planner.alternatives(
-                library, text_field(payload, "prev_id", 40), num(payload.get("target_bpm"), None, 20, 400),
-                set(id_list(payload, "exclude")))})
+            here = songs_played_at(text_field(payload, "venue", 60))
+            exclude = set(id_list(payload, "exclude"))
+            if here and payload.get("avoid_repeats") is True:
+                exclude |= {i for i in library.tracks if library.song(i) in here}
+            return self._json({"tracks": mark_played_here(planner.alternatives(
+                library, text_field(payload, "prev_id", 40), num(payload.get("target_bpm"), None, 20, 400), exclude), here)})
         if self.path == "/api/online/enrich":
             if payload.get("action") == "stop":
                 return self._json({**online_status(), "enrich": enricher.stop()})
@@ -667,7 +833,7 @@ class Handler(SimpleHTTPRequestHandler):
             if len(ids) < 2:
                 return self._json({"error": "A plan needs at least 2 tracks"}, 400)
             return self._json({"id": store.add_set_plan(name, ids, text_field(payload, "shape", 20) or None)})
-        m = re.fullmatch(r"/api/plans/(\d+)/(export|unexport|delete)", self.path)
+        m = re.fullmatch(r"/api/plans/(\d{1,15})/(export|unexport|delete)", self.path)
         if m:
             plan = store.set_plan(int(m.group(1)))
             if not plan:
@@ -706,7 +872,7 @@ class Handler(SimpleHTTPRequestHandler):
             first = not store.goals()
             gid = store.add_goal(metric, target, direction, focus=bool(payload.get("focus")) or first)
             return self._json({"id": gid})
-        m = re.fullmatch(r"/api/goals/(\d+)/(focus|archive)", self.path)
+        m = re.fullmatch(r"/api/goals/(\d{1,15})/(focus|archive)", self.path)
         if m:
             ok = store.focus_goal(int(m.group(1))) if m.group(2) == "focus" else store.archive_goal(int(m.group(1)))
             return self._json({"ok": ok}, 200 if ok else 404)
@@ -740,35 +906,41 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"added": added})
 
         if self.path == "/api/settings":
-            cfg = load_config()
-            if "store_country" in payload:
-                c = text_field(payload, "store_country", 2).lower()
-                if c and not re.fullmatch(r"[a-z]{2}", c):
-                    return self._json({"error": "Use a two-letter country code, like us or gb"}, 400)
-                if c:
-                    cfg["store_country"] = c
-                else:
-                    cfg.pop("store_country", None)
-            if "check_updates" in payload:
-                cfg["check_updates"] = payload["check_updates"] is True
-            if "anthropic_api_key" in payload:
-                key = payload["anthropic_api_key"]
-                if key is not None and not isinstance(key, str):
-                    return self._json({"error": "The key should be text"}, 400)
-                key = (key or "").strip()
-                if len(key) > 500 or any(c.isspace() for c in key):
-                    return self._json({"error": "That doesn't look like an Anthropic API key"}, 400)
-                if key:
-                    cfg["anthropic_api_key"] = key
-                else:
-                    cfg.pop("anthropic_api_key", None)
-            save_config(cfg)
-            return self._json({"ok": True, "ai": "claude" if anthropic_client() else "local"})
+            with _config_lock:
+                cfg = load_config()
+                if "store_country" in payload:
+                    c = text_field(payload, "store_country", 2).lower()
+                    if c and not re.fullmatch(r"[a-z]{2}", c):
+                        return self._json({"error": "Use a two-letter country code, like us or gb"}, 400)
+                    if c:
+                        cfg["store_country"] = c
+                    else:
+                        cfg.pop("store_country", None)
+                if "check_updates" in payload:
+                    cfg["check_updates"] = payload["check_updates"] is True
+                if "update_later" in payload:
+                    version = text_field(payload, "update_later", 20)
+                    if not updates.version_tuple(version):
+                        return self._json({"error": "That isn't a version number"}, 400)
+                    cfg["update_later"] = updates.later(version)
+                if "anthropic_api_key" in payload:
+                    key = payload["anthropic_api_key"]
+                    if key is not None and not isinstance(key, str):
+                        return self._json({"error": "The key should be text"}, 400)
+                    key = (key or "").strip()
+                    if len(key) > 500 or any(c.isspace() for c in key):
+                        return self._json({"error": "That doesn't look like an Anthropic API key"}, 400)
+                    if key:
+                        cfg["anthropic_api_key"] = key
+                    else:
+                        cfg.pop("anthropic_api_key", None)
+                save_config(cfg)
+            return self._json({"ok": True, "ai": "claude" if ai_ready() else "local"})
 
         return self._json({"error": "Not found"}, 404)
 
 
-_server: ThreadingHTTPServer | None = None
+_server: Server | None = None
 
 
 def shutdown() -> None:
@@ -779,19 +951,39 @@ def shutdown() -> None:
         _server.shutdown()
 
 
+def load_library() -> None:
+    """The first load, then everything that keeps the library fresh. Runs behind the page, which is already up."""
+    try:
+        refresh_online()
+        refresh_ratings()
+        apply_saved_folder()
+        library.refresh()
+        print(f"Library loaded: {library.status()['sessions']} rekordbox sessions", flush=True)
+    except Exception:  # the page must come up and say what's wrong, not wait forever
+        traceback.print_exc()
+        library.error = library.error or "Could not read rekordbox library. Details are in the server log."
+    finally:
+        library_ready.set()
+    threading.Thread(target=every, args=(5, library.refresh), daemon=True).start()
+    # each on its own thread: these can take a while, and Live must keep following rekordbox meanwhile
+    threading.Thread(target=every, args=(5, study), daemon=True).start()
+    threading.Thread(target=every, args=(30, lambda: recordings.scan(store)), daemon=True).start()
+    store.cache_prune(120 * 86400)
+
+
+def study() -> None:
+    """What improves suggestions but nothing waits for: waveform energy for new tracks, and learning from new sets."""
+    library.read_new_energy()
+    library.learn()
+
+
 def serve(port: int) -> None:
     global _server
     paths.ensure_data_dir()
-    store.cache_prune(120 * 86400)
-    refresh_online()
-    apply_saved_folder()
-    library.refresh()
-    threading.Thread(target=every, args=(5, library.refresh), daemon=True).start()
-    # on its own thread: analysing a long recording takes a while, and Live must keep following rekordbox meanwhile
-    threading.Thread(target=every, args=(30, lambda: recordings.scan(store)), daemon=True).start()
-    _server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"Blendbook {VERSION} running at http://localhost:{port}  ({library.status()['sessions']} rekordbox sessions)",
-          flush=True)
+    _server = Server(("127.0.0.1", port), Handler)
+    library_ready.clear()
+    threading.Thread(target=load_library, daemon=True).start()
+    print(f"Blendbook {VERSION} running at http://localhost:{port}", flush=True)
     try:
         _server.serve_forever()
     except KeyboardInterrupt:

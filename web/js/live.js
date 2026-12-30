@@ -1,4 +1,4 @@
-import { h, clear, api, fmtBpm, fmtDuration, fmtTime, relTime, trackLine, fmtKey, emptyState, speak } from "./ui.js";
+import { h, clear, api, fmtBpm, fmtDuration, fmtTime, relTime, trackLine, fmtKey, emptyState, speak, mixLine, rateBlend } from "./ui.js";
 import { coachBox, chartsReady } from "./coach.js";
 import { prefs, toast } from "./app.js";
 
@@ -7,6 +7,12 @@ const DIRECTIONS = [["down", "Bring it down"], ["hold", "Hold energy"], ["up", "
 
 // Controller state survives tab switches so a running set isn't lost.
 const controller = { mon: null, status: null, state: null, events: [], transitions: [], view: null };
+
+// Practice counts blends too, wherever the controller was connected from
+const blendListeners = new Set();
+export function onBlend(fn) { blendListeners.add(fn); return () => blendListeners.delete(fn); }
+export const controllerReady = () => !!controller.status?.connected;
+
 // phone mode: mixer state is relayed to the server so a paired phone can show it
 const phoneRelay = { on: false, lastSent: 0, timer: null };
 function relayMixer(force = false) {
@@ -22,7 +28,7 @@ function relayMixer(force = false) {
 const SOURCE_KEY = "db_listen_source";
 const stored = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
 const store = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
-const listening = { session: null, level: null, seconds: 0, error: null, view: null, inputs: [],
+const listening = { session: null, starting: false, level: null, seconds: 0, error: null, view: null, inputs: [],
   source: stored(SOURCE_KEY, "system") };
 
 // ---------- slot clock: when your set has to end, and how many more tracks fit ----------
@@ -72,7 +78,9 @@ async function flushMixLog() {
       body: JSON.stringify({ client_session: mixlog.session, events: batch }),
     });
     if (!res.ok) throw new Error(res.status);
-    mixlog.outbox.splice(0, batch.length);
+    // by event, not by count: the outbox may have been emptied by beaconMixLog() while this was on its way
+    const sent = new Set(batch);
+    mixlog.outbox = mixlog.outbox.filter((e) => !sent.has(e));
     mixlog.saved += batch.length;
     mixlog.failed = false;
   } catch {
@@ -98,6 +106,8 @@ export function mountLive(root) {
   let manualTrack = null; // a track picked by hand, when rekordbox hasn't logged one yet
   let manualAt = 0;
   let refreshing = false;
+  let again = false;
+  let shownNext = null; // what the "Play next" card was last drawn from
   let timer = null;
   let pip = null;
   let spark = null;
@@ -111,6 +121,10 @@ export function mountLive(root) {
   const announcer = h("p", { class: "sr-only", "aria-live": "polite" });
   let announced = { id: null, tone: null };
   const nextEl = h("div");
+  const rateEl = h("section", { class: "card rate-card", hidden: true });
+  let shownRate = null;
+  let mixOut = null; // where to bring the next track in over the one playing
+  const rankedBy = h("p", {}, "Ranked by tempo fit, genre, and what you've played after this before.");
   const dirButtons = DIRECTIONS.map(([key, label]) => h("button", {
     type: "button", "aria-pressed": String(key === direction),
     onclick: () => {
@@ -160,9 +174,10 @@ export function mountLive(root) {
     h("div", { class: "grid live-grid" },
       h("div", { class: "stack" },
         nowEl,
+        rateEl,
         h("section", { class: "card" },
           h("div", { class: "card-head" },
-            h("div", {}, h("h2", {}, "Play next"), h("p", {}, "Ranked by tempo fit, genre, and what you've played after this before.")),
+            h("div", {}, h("h2", {}, "Play next"), rankedBy),
             h("div", { class: "segmented", role: "group", "aria-label": "Energy direction" }, dirButtons)),
           nextEl)),
       h("div", { class: "stack" },
@@ -180,33 +195,37 @@ export function mountLive(root) {
           searchInput, searchResults))));
 
   async function refresh() {
-    if (refreshing) return; // a slow answer must not be overwritten by, or overwrite, a newer one
+    // a slow answer must not be overwritten by, or overwrite, a newer one; but a button pressed meanwhile still counts
+    if (refreshing) { again = true; return; }
     refreshing = true;
     try {
-      await syncLive();
+      do { again = false; await syncLive(); } while (again);
     } finally {
       refreshing = false;
     }
   }
 
   async function syncLive() {
+    let picked = null;
     try {
       live = await api(`/api/live?direction=${direction}`);
+      // Anything rekordbox logs after a hand pick replaces it, however long this page was out of sight.
+      if (manualTrack && live.active && new Date(live.now_playing.logged_at).getTime() > manualAt) manualTrack = null;
+      if (manualTrack) picked = await api(`/api/suggest?track_id=${encodeURIComponent(manualTrack.id)}&direction=${direction}`);
     } catch (e) {
       clear(nowEl, emptyState("Can't reach Blendbook's server", e.message));
       return;
     }
-    // Anything rekordbox logs after a hand pick replaces it, however long this page was out of sight.
-    if (manualTrack && live.active && new Date(live.now_playing.logged_at).getTime() > manualAt) manualTrack = null;
     let suggestions = live.suggestions || [];
     plan = live.plan || null;
-    if (manualTrack) {
-      ({ suggestions, plan } = await api(`/api/suggest?track_id=${encodeURIComponent(manualTrack.id)}&direction=${direction}`));
-    }
+    mixOut = live.now_playing?.mix_out || null;
+    if (picked) ({ suggestions, plan, mix_out: mixOut } = picked);
+    if (live.learning) rankedBy.textContent = "Ranked by tempo, genre, and how you've picked tracks in past sets.";
     phoneRelay.on = !!live.phone_enabled;
     clearInterval(phoneRelay.timer);
     if (phoneRelay.on) phoneRelay.timer = setInterval(() => relayMixer(true), 2000); // heartbeat while idle
     renderNow();
+    renderRate();
     renderNext(suggestions, plan);
     lastSuggestions = suggestions;
     updateMini(suggestions);
@@ -257,6 +276,8 @@ export function mountLive(root) {
         live.active && !manualTrack && remaining != null && h("div", {}, h("b", {}, `~${fmtDuration(remaining)}`), h("span", {}, "Left (estimate)")),
         live.session && live.active && h("div", {}, h("b", {}, live.session.track_count), h("span", {}, `tracks since ${fmtTime(live.session.started_at)}`))),
       live.active && !manualTrack && pct != null && h("div", { class: "progress", role: "progressbar", "aria-label": "Estimated position in track", "aria-valuenow": Math.round(pct), "aria-valuemin": 0, "aria-valuemax": 100 }, h("i", { style: { width: `${pct}%` } })),
+      isLive && mixOut?.start_sec != null && h("p", { class: "mix-out" }, h("b", {}, `Bring the next track in at ${fmtDuration(mixOut.start_sec)}`),
+        mixOutWhen(elapsedOnTrack), ` · ${mixOut.bars_left} bars before the end`),
       slotNow && h("div", { class: `banner slot-banner ${slotNow.tone}` },
         h("div", {}, h("b", {}, `Ends ${fmtTime(slotNow.end.toISOString())}. `), slotNow.text)),
       live.active && live.bpm_path?.length > 1 && sparkEl,
@@ -269,6 +290,26 @@ export function mountLive(root) {
     }
   }
 
+  // rekordbox's log is about a minute behind and doesn't know the pitch fader, so this is only ever "about"
+  function mixOutWhen(elapsed) {
+    if (elapsed == null) return "";
+    const left = mixOut.start_sec - elapsed;
+    return left > 20 ? `, in about ${fmtDuration(Math.round(left / 10) * 10)}` : left > -20 ? ", about now" : ", which has probably passed";
+  }
+
+  function renderRate() {
+    const t = live.active && !manualTrack ? live.last_transition : null;
+    const drawn = JSON.stringify(t && [t.from.id, t.to.id, t.rating]);
+    if (drawn === shownRate) return; // redrawn only when it's a different blend, so a press never lands on a rebuilt button
+    shownRate = drawn;
+    rateEl.hidden = !t;
+    if (!t) return;
+    clear(rateEl, h("div", { class: "track-line" }, h("b", {}, "Did that blend work?"),
+      h("div", { class: "track-meta" }, `${t.from.title} → ${t.to.title}`)),
+    rateBlend({ session_id: live.session.id, from: t.from, to: t.to, rating: t.rating,
+      onRated: (r) => { shownRate = JSON.stringify([t.from.id, t.to.id, r]); } }));
+  }
+
   // Countdown to the end of the slot, with how many more tracks fit at this set's pace. null when no end is set.
   function slotLine(trackLeftSec) {
     const end = slotEndDate(slot.end);
@@ -277,6 +318,10 @@ export function mountLive(root) {
   }
 
   function renderNext(suggestions, plan) {
+    // polled every few seconds: leave the list alone unless it changed, so it doesn't flicker or lose a selection
+    const drawn = JSON.stringify([suggestions, plan]);
+    if (drawn === shownNext) return;
+    shownNext = drawn;
     const fromPlan = plan?.next ? h("div", { class: "plan-next" },
       h("div", { class: "suggestion top" },
         h("div", { class: "track-line" },
@@ -284,6 +329,7 @@ export function mountLive(root) {
           h("div", { class: "track-title", style: { marginTop: "4px" } }, plan.next.title),
           h("div", { class: "track-meta" }, [plan.next.artist, plan.next.bpm ? `${fmtBpm(plan.next.bpm)} BPM` : null, fmtKey(plan.next), plan.next.genre].filter(Boolean).join(" · "))),
         plan.next.bpm_delta_pct != null && h("div", { class: "delta" }, `${plan.next.bpm_delta_pct > 0 ? "+" : ""}${plan.next.bpm_delta_pct}%`),
+        mixLine(plan.next.mix, { start: false }),
         h("div", { class: "chips" },
           h("span", { class: "chip chip-accent" }, `track ${plan.next_position} of ${plan.length}`),
           plan.then.length > 0 && h("span", { class: "chip" }, `then ${plan.then.map((t) => t.title).join(", ")}`))),
@@ -297,7 +343,8 @@ export function mountLive(root) {
     clear(nextEl, fromPlan, suggestions.slice(0, 8).map((s, i) => h("div", { class: `suggestion${i === 0 && !plan?.next ? " top" : ""}` },
       trackLine(s),
       h("div", { class: "delta" }, `${s.bpm_delta_pct > 0 ? "+" : ""}${s.bpm_delta_pct}%`),
-      h("div", { class: "chips" }, s.reasons.map((r, j) => h("span", { class: `chip ${r.startsWith("key clash") ? "chip-warn" : j === 0 && r.startsWith("you've") ? "chip-accent" : ""}` }, r))))));
+      mixLine(s.mix, { start: false }),
+      h("div", { class: "chips" }, s.reasons.map((r, j) => h("span", { class: `chip ${reasonTone(r, j)}` }, r))))));
   }
 
   // ---------- FLX4 controller ----------
@@ -373,8 +420,10 @@ export function mountLive(root) {
       forgetController(controller.mon, st.deviceName);
       toast("Forgot the learned controls.");
     });
-    const picker = inputs.length > 1 && h("label", { class: "field", style: { marginTop: "8px" } }, h("span", {}, "MIDI input"),
+    // also with a single input it didn't connect to by itself: not every controller has a name Blendbook recognises
+    const picker = inputs.length > (st?.connected ? 1 : 0) && h("label", { class: "field", style: { marginTop: "8px" } }, h("span", {}, "MIDI input"),
       h("select", { onchange: (e) => controller.mon.useInput(e.target.value) },
+        !st?.connected && h("option", { value: "", selected: true, disabled: true }, "Choose your controller…"),
         inputs.map((p) => h("option", { value: p.id, selected: p.name === st?.deviceName }, p.name))));
     clear(ui.mapBox,
       st?.connected && !st.mapSource && h("div", { class: "banner warn" }, h("div", {},
@@ -459,7 +508,10 @@ export function mountLive(root) {
         queueMixEvent(e);
         const text = describeEvent(e);
         if (!text) return;
-        if (e.type === "transition_end") controller.transitions.push(e);
+        if (e.type === "transition_end") {
+          controller.transitions.push(e);
+          blendListeners.forEach((fn) => fn(e));
+        }
         controller.events.unshift({ ts: e.ts || Date.now(), text });
         controller.events.length = Math.min(controller.events.length, 60);
         if (e.type === "bass_clash" && prefs.speak) speak("Both basses up.");
@@ -525,7 +577,8 @@ export function mountLive(root) {
       np ? h("div", {},
         h("div", { class: "now-eyebrow" }, live?.active ? "Now playing" : "Last played"),
         h("div", { class: "track-title", style: { fontSize: "1.05rem", marginTop: "4px" } }, np.title),
-        h("div", { class: "track-meta" }, `${np.artist} · ${fmtBpm(np.bpm)} BPM`)) : "",
+        h("div", { class: "track-meta" }, `${np.artist} · ${fmtBpm(np.bpm)} BPM`),
+        (live?.active || manualTrack) && mixOut?.start_sec != null && h("div", { class: "mix-line" }, `Next track in at ${fmtDuration(mixOut.start_sec)}`)) : "",
       plan?.next ? h("div", { class: "suggestion top", style: { marginTop: "12px" } },
         h("div", { class: "track-line" }, h("div", { class: "now-eyebrow" }, `Plan · ${plan.next_position} of ${plan.length}`),
           h("div", { class: "track-title" }, plan.next.title), h("div", { class: "track-meta" }, plan.next.artist)),
@@ -575,7 +628,7 @@ export function mountLive(root) {
     listenUi.text.textContent = !listening.session
       ? (listening.source === "system"
         ? "Measures your set's loudness and bass, mid and high balance. Only those numbers are kept, never the audio. This source hears your computer's own output, so it can drop out if rekordbox plays through your controller: a mic or line-in works too."
-        : "Measures your set's loudness and bass, mid and high balance from this input. Only those numbers are kept, never the audio.")
+        : "Measures your set's loudness and bass, mid and high balance from this input. Only those numbers are kept, never the audio. Playing through Bluetooth? Don't pick the speaker's own mic: that drops the music to phone-call quality.")
       : `Listening for ${clock}. Only levels are saved, never audio.`;
     const lvl = listening.level;
     listenUi.fill.style.width = `${Math.round(Math.max(0, ((lvl ?? -60) + 60) / 60) * 100)}%`;
@@ -611,6 +664,8 @@ export function mountLive(root) {
 
   async function toggleListen() {
     if (listening.session) return stopListening();
+    if (listening.starting) return; // the browser is still asking: a second capture would run with no way to stop it
+    listening.starting = true;
     listening.error = null;
     try {
       const { startListening, audioInputs } = await import("./listen.js");
@@ -628,6 +683,8 @@ export function mountLive(root) {
       listening.error = e.name === "NotAllowedError"
         ? (listening.source === "system" ? "Screen sharing was cancelled or blocked." : "Microphone access was blocked. Allow it in Chrome's address bar.")
         : e.message;
+    } finally {
+      listening.starting = false;
     }
     renderListen();
   }
@@ -655,6 +712,11 @@ export function mountLive(root) {
       pip?.close();
     },
   };
+}
+
+function reasonTone(r, j) {
+  if (r.startsWith("key clash") || r.endsWith("didn't work")) return "chip-warn";
+  return j === 0 && r.startsWith("you") ? "chip-accent" : "";
 }
 
 function describeEvent(e) {

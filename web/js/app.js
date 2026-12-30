@@ -3,8 +3,10 @@ import { mountLive } from "./live.js";
 import { mountSessions } from "./sessions.js";
 import { mountInsights } from "./insights.js";
 import { mountPlan } from "./plan.js";
+import { mountPractice } from "./practice.js";
+import { checkForUpdate, initUpdates } from "./update.js";
 
-const views = { live: mountLive, sessions: mountSessions, insights: mountInsights, plan: mountPlan };
+const views = { live: mountLive, sessions: mountSessions, insights: mountInsights, plan: mountPlan, practice: mountPractice };
 const viewEl = document.getElementById("view");
 let current = null;
 
@@ -22,6 +24,12 @@ export const RELEASES_URL = "https://github.com/ujjaidasani/blendbook/releases";
 /** What a new user needs to do before Blendbook has anything to show, or null once it does. */
 export function setupHelp(st = appState.status) {
   if (!st) return null;
+  if (st.loading) {
+    return h("div", { class: "setup", role: "status" },
+      h("h2", {}, "Reading your rekordbox library…"),
+      h("p", { class: "muted" }, "This usually takes a few seconds, or longer the first time after a restart."),
+      h("div", { class: "skeleton" }));
+  }
   const step = (title, ...body) => h("li", {}, h("b", {}, title), " ", ...body);
   if (!st.found) {
     return h("div", { class: "setup" },
@@ -66,7 +74,7 @@ function route(force = false) {
   const help = setupHelp();
   if (help && !(name === "plan" && appState.status.found && !appState.status.error && appState.status.tracks)) {
     current?.destroy?.();
-    current = { name, setup: true };
+    current = { name, setup: true, loading: !!appState.status.loading };
     viewEl.replaceChildren(help);
     return;
   }
@@ -107,8 +115,12 @@ async function refreshStatus() {
   try {
     const st = await api("/api/status");
     appState.status = st;
-    if (current?.setup) route(true); // still setting up: show the next step, or the real page once it's ready
-    if (!st.found) {
+    // still setting up: show the next step, or the real page once it's ready
+    if (current?.setup && !(current.loading && st.loading)) route(true);
+    if (st.loading) {
+      pill.className = "status-pill";
+      pill.textContent = "Reading library…";
+    } else if (!st.found) {
       pill.className = "status-pill err";
       pill.textContent = "rekordbox not found";
     } else if (st.error) {
@@ -124,12 +136,6 @@ async function refreshStatus() {
     pill.className = "status-pill err";
     pill.textContent = "Server offline";
   }
-}
-
-function showUpdate(update) {
-  const link = document.getElementById("updateLink");
-  link.hidden = !update;
-  if (update) { link.href = update.url; link.textContent = `Update to ${update.version}`; }
 }
 
 function initSettings() {
@@ -192,11 +198,12 @@ function initSettings() {
   document.getElementById("resetFolderBtn").addEventListener("click", async () => { await chooseFolder(true); fill(); });
 
   const updateToggle = document.getElementById("updateToggle");
-  api("/api/update").then((u) => { updateToggle.checked = u.enabled; showUpdate(u.update); }).catch(() => {});
+  checkForUpdate().then((u) => { if (u) updateToggle.checked = u.enabled; });
+  dlg.addEventListener("close", () => checkForUpdate()); // the popup waits for Settings to close
   updateToggle.addEventListener("change", async () => {
     try {
       await postJSON("/api/settings", { check_updates: updateToggle.checked });
-      showUpdate(updateToggle.checked ? (await api("/api/update")).update : null);
+      await checkForUpdate();
     } catch (e) { toast(e.message); }
   });
 
@@ -223,11 +230,19 @@ function initSettings() {
 
 window.addEventListener("hashchange", () => route());
 initSettings();
+initUpdates();
 setInterval(refreshStatus, 30000);
-refreshStatus().then(async () => {
+(async () => {
+  await refreshStatus();
+  while (appState.status?.loading) {
+    if (!current) route(); // says it's loading; refreshStatus swaps in the real page
+    await new Promise((r) => setTimeout(r, 700));
+    await refreshStatus();
+  }
   // Blendbook opens on Plan, unless a set is running right now
   if (!location.hash) {
     try { if ((await api("/api/live")).active) history.replaceState(null, "", "#live"); } catch {}
   }
-  route();
-});
+  // the loading loop may have opened the page already: only open it again if it should be a different one
+  if (current?.name !== (location.hash.slice(1) || "plan").split("/")[0]) route();
+})();

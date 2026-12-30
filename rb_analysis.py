@@ -9,6 +9,8 @@ asks. Checked against ReccoBeats' energy on 585 tracks, the two agree moderately
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -49,13 +51,19 @@ def relative_energy(features: dict[str, tuple[float, float]]) -> dict[str, float
 
 
 class EnergyReader:
-    """Reads each analysis file once: the library reloads often, and these only change when a track is re-analysed."""
+    """Reads each analysis file once, ever: they only change when a track is re-analysed, and thousands of small files
+    take minutes to read when the disk hasn't seen them since the computer started. What was read is kept in `saved`."""
 
-    def __init__(self):
+    def __init__(self, saved: Path | None = None):
         self._seen: dict[str, tuple[float, tuple[float, float] | None]] = {}
+        self._saved = saved
+        try:
+            self._seen = {p: (m, (a, b)) for p, (m, a, b) in json.loads(saved.read_text(encoding="utf-8")).items()}
+        except (AttributeError, OSError, ValueError, TypeError):  # none given, none yet, or damaged: read them again
+            pass
 
-    def energies(self, rb_dir: Path, tracks: dict[str, dict]) -> dict[str, float]:
-        features = {}
+    def _files(self, rb_dir: Path, tracks: dict[str, dict]):
+        """Each track's analysis file: (track id, path, modified, what was read from it, or None if it wasn't)."""
         for tid, t in tracks.items():
             if t.get("is_sample") or not t.get("analysis_path"):
                 continue
@@ -65,8 +73,35 @@ class EnergyReader:
             except OSError:
                 continue
             seen = self._seen.get(str(path))
-            if not seen or seen[0] != mtime:
+            yield tid, path, mtime, seen if seen and seen[0] == mtime else None
+
+    def unread(self, rb_dir: Path, tracks: dict[str, dict]) -> list[str]:
+        return [tid for tid, _, _, seen in self._files(rb_dir, tracks) if seen is None]
+
+    def energies(self, rb_dir: Path, tracks: dict[str, dict], read_new: bool = True) -> dict[str, float]:
+        features, read = {}, 0
+        for tid, path, mtime, seen in self._files(rb_dir, tracks):
+            if seen is None:
+                if not read_new:
+                    continue
                 seen = self._seen[str(path)] = (mtime, read_features(path))
+                read += 1
+                if read % 500 == 0:
+                    self._save()  # a long first read isn't lost if Blendbook quits part-way
             if seen[1]:
                 features[tid] = seen[1]
+        if read:
+            self._save()
         return relative_energy(features)
+
+    def _save(self) -> None:
+        if not self._saved:
+            return
+        # a file that couldn't be read is left out, so it's tried again next time Blendbook starts
+        data = {p: (m, *f) for p, (m, f) in list(self._seen.items()) if f}
+        tmp = self._saved.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, self._saved)
+        except OSError:  # a full disk only costs the time to read them again
+            pass

@@ -1,5 +1,6 @@
 import { h, clear, api, postJSON, fmtDate, fmtBpm, fmtDuration, stat, trackLine, emptyState, renderMarkdown } from "./ui.js";
 import { coachBox, chartsReady } from "./coach.js";
+import { toast } from "./app.js";
 
 const METRICS = [["tracks", "Tracks"], ["duration", "Length"], ["bpm", "Tempo range"], ["smooth", "Smooth tempo %"]];
 
@@ -60,6 +61,7 @@ export function mountInsights(root) {
           h("div", {}, h("h2", {}, "Your sets over time"), h("p", {}, "Select a set to open it.")),
           h("div", { class: "segmented", role: "group", "aria-label": "Metric" }, metricButtons)),
         timelineEl),
+      d.suggestion_check && suggestionCheck(d.suggestion_check),
 
       h("div", { class: "grid two" },
         h("section", { class: "card" },
@@ -68,7 +70,7 @@ export function mountInsights(root) {
             h("div", { class: "track-line", style: { flex: 1 } },
               h("div", { class: "track-title" }, p.from.title),
               h("div", { class: "track-meta" }, "→ ", p.to.title, ` · ${fmtBpm(p.from.bpm)} → ${fmtBpm(p.to.bpm)} BPM`)),
-            h("span", { class: "right" }, `${p.count}×`)],
+            h("span", { class: "right" }, `${p.count}×`, p.rating && h("div", { class: p.rating > 0 ? "rated-ok" : "rated-bad" }, p.rating > 0 ? "worked" : "didn't work"))],
           "No repeated pairs yet. As you play more sets, your go-to blends show up here.")),
         h("section", { class: "card" },
           h("div", { class: "card-head" }, h("div", {}, h("h2", {}, "Most played"), h("p", {}, "Across every set."))),
@@ -97,6 +99,24 @@ export function mountInsights(root) {
     });
   }
 
+  /** How often the track you really played next was one Blendbook would have shown. */
+  function suggestionCheck(c) {
+    const pct = Math.round((100 * c.found) / c.picks);
+    const gained = c.found - c.found_standard;
+    return h("section", { class: "card" },
+      h("div", { class: "card-head" }, h("div", {}, h("h2", {}, "How well Live knows your taste"),
+        h("p", {}, `Checked against your last ${c.sets} sets, each using only what you'd played before it.`))),
+      h("div", { class: "check" },
+        h("div", { class: "check-value" }, `${pct}%`),
+        h("div", { class: "check-text" },
+          h("p", {}, `When your next track came from your library, it was in Live's top ${c.shown} suggestions ${c.found} of ${c.picks} times.`),
+          h("p", { class: "muted small" }, c.learning
+            ? `Learning from your past sets found ${gained} more than the standard ranking, so Live uses it.`
+            : "Live uses the standard ranking. Learning from your sets hasn't beaten it yet, and Blendbook checks again after every set."),
+          c.loaded_mid_set > 0 && h("p", { class: "muted small" },
+            `Not counted: ${c.loaded_mid_set} ${c.loaded_mid_set === 1 ? "track" : "tracks"} you added to your library mid-set, just before playing ${c.loaded_mid_set === 1 ? "it" : "them"}.`))));
+  }
+
   // ---------- habit goals + weekly digest ----------
 
   const goalCharts = [];
@@ -115,8 +135,9 @@ export function mountInsights(root) {
         h("div", { class: "card-head" }, h("div", {}, h("h2", {}, "Since last week"),
           h("p", {}, "From your last 7 days of sets."))),
         renderMarkdown(dg.lines.map((l) => `- ${l}`).join("\n")),
-        dg.standout?.session_id && h("a", { class: "btn btn-sm btn-quiet", style: { marginTop: "8px" },
-          href: `#sessions/${dg.standout.session_id}` }, "Open that set")),
+        h("div", { class: "about-actions" },
+          h("a", { class: "btn btn-sm", href: "#practice" }, "Practise"),
+          dg.standout?.session_id && h("a", { class: "btn btn-sm btn-quiet", href: `#sessions/${dg.standout.session_id}` }, "Open that set"))),
       h("section", { class: "card" },
         h("div", { class: "card-head" },
           h("div", {}, h("h2", {}, "Goals"), h("p", {}, "Pick a habit to work on. Each set is checked against it."))),
@@ -131,6 +152,10 @@ export function mountInsights(root) {
   function goalCard(goal, refresh) {
     const sign = goal.direction === "at_most" ? "≤" : "≥";
     const fmt = (v) => (v == null ? "—" : goal.unit === "%" ? `${v}%` : goal.unit === "s" ? `${v}s` : `${v}`);
+    const change = async (what) => {
+      try { await postJSON(`/api/goals/${goal.id}/${what}`, {}); } catch (e) { toast(e.message); }
+      refresh();
+    };
     const chartEl = h("div", { class: "chart", style: { minHeight: "160px" } });
     const trendChip = { improving: ["Improving", "good"], slipping: ["Slipping", "bad"], steady: ["Steady", "muted"] }[goal.trend];
     chartsReady.then((c) => {
@@ -156,8 +181,8 @@ export function mountInsights(root) {
           : "No sets with this data yet."),
       chartEl,
       h("div", { style: { display: "flex", gap: "8px", marginTop: "8px" } },
-        !goal.focus && h("button", { class: "btn btn-sm", onclick: async () => { await postJSON(`/api/goals/${goal.id}/focus`, {}); refresh(); } }, "Make focus"),
-        h("button", { class: "btn btn-sm btn-quiet", onclick: async () => { await postJSON(`/api/goals/${goal.id}/archive`, {}); refresh(); } }, "Remove")));
+        !goal.focus && h("button", { class: "btn btn-sm", onclick: () => change("focus") }, "Make focus"),
+        h("button", { class: "btn btn-sm btn-quiet", onclick: () => change("archive") }, "Remove")));
   }
 
   function addGoalForm(metrics, existing, refresh) {

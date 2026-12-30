@@ -57,10 +57,17 @@ find has a link to it on Beatport. Blendbook doesn't connect to Beatport itself:
   rekordbox adds a track to history about a minute after it starts; if you want suggestions sooner, pick the track by hand.
 - **Play next**: ranks your library by tempo fit (half/double time included), genre, key when rekordbox has it, and,
   most usefully, *what you've played after this track before*. Pick "Bring it down / Hold / Lift it" to steer energy.
+  It also learns from how you've picked tracks in past sets, on your computer, and uses that only if it finds more of
+  your real next tracks than the standard ranking does. Insights shows the score.
 - **Mixer view** (Chrome/Edge): listens to your controller over MIDI at the same time as rekordbox, flags both basses
   being up, times each blend, and keeps a mix log. The DDJ-FLX4 and DDJ-400 work right away. For anything else, press
   **Teach Blendbook this controller**, move each fader and EQ when asked, and you're done in about a minute.
   `midi-lab.html` lets you check the mapping, or simulate a controller without one.
+- **Where to mix**: when rekordbox has analysed a track's phrases, Live says when to bring the next one in, where to swap
+  the bass, and how long until the new track drops. Plan shows the same between every two tracks. Drops are reliable;
+  outros less so, so trust your ears. For tracks without it, tick **Phrase** when you run Analyze Track in rekordbox.
+- **Rate your blends**: say whether each blend worked, on Live as you play or later in Sessions. Live and Plan favour the
+  ones that did and drop the ones that didn't.
 - **Following your plan**: when the playing track is in a saved plan, "Next in your plan" shows the plan's next
   track (skipping any you've already played) above the usual suggestions.
 - **Slot clock**: set "Set ends at" and Blendbook counts down to it, tells you how many more tracks fit at this set's
@@ -90,6 +97,13 @@ doesn't allow recording streamed tracks, so Blendbook doesn't record them either
 tracks played to the very end, genre switches, first-time plays, and plain-language takeaways tied to specific tracks.
 **Copy tracklist** gives you a timestamped list (`00:04:55 Artist – Title`) to paste under a mix upload.
 
+**Practice**: up to five blends worth drilling, picked from your recent sets: ones you said didn't work, bass clashes, drifting
+beats and late mixes. Get each one clean three times in a row. With your controller connected Blendbook judges every try
+(12 seconds or longer, both basses up for 2 seconds at most); without one, mark them yourself. It compares this week with last.
+
+**Venues**: add where you played to a set in Sessions. When you plan another set there, Blendbook marks the tracks you've
+already played at that venue, and can leave them out.
+
 **Goals**: pick habits to work on (gaps between tracks, tempo jumps, bass clash time…) on the Insights page. Every
 set is checked against them, with a trend chart and a "since last week" summary with one thing to drill.
 
@@ -118,7 +132,8 @@ both, online keys matched rekordbox only 28% of the time.
 read-only screen with now playing, what's next and mixer warnings. Off by default, off again after a restart.
 
 **Insights**: habits across all sets: signature transitions, go-to openers, most-played tracks and artists,
-favourites you've stopped playing, and the part of your library you've never played out.
+favourites you've stopped playing, and the part of your library you've never played out. **How well Live knows your
+taste** replays your recent sets and counts how often the track you really played next was in Live's top 8.
 
 ## AI coach
 
@@ -133,7 +148,7 @@ There's no account, no analytics and no tracking. Blendbook never uploads your l
 
 | Where | What's there |
 |---|---|
-| Mac: `~/Library/Application Support/Blendbook`, Windows: `%APPDATA%\Blendbook` | Mix log, plans, goals, settings, a working copy of your rekordbox library, backups |
+| Mac: `~/Library/Application Support/Blendbook`, Windows: `%APPDATA%\Blendbook` | Mix log, plans, goals, blend ratings, venues, practice, settings, a working copy of your rekordbox library, backups |
 | `Blendbook Recordings` in your Music folder | Any mix recordings you drop in |
 
 Data leaves your computer only when you use a feature that needs it:
@@ -141,7 +156,7 @@ Data leaves your computer only when you use a feature that needs it:
 - **Finding music and Fill in keys** send track titles and artist names (nothing else) to Apple, MusicBrainz,
   ListenBrainz and ReccoBeats. Playing a preview streams it from Apple to your browser.
 - **The AI coach** (only with your key) sends your question and set data to your AI provider.
-- **Check for new versions** is off until you turn it on in Settings. Then Blendbook asks GitHub for the latest version once a day, and sends nothing about you or your library.
+- **Check for new versions** is off until you say yes: Blendbook asks you once, and the switch is in Settings. Then it asks GitHub for the latest version once a day, and sends nothing about you or your library.
 - **Copy diagnostics** in Settings only copies text to your clipboard, so nothing is sent unless you paste it somewhere. It has your setup and recent log lines, with your home folder hidden. Have a read before sending it.
 
 ## Security
@@ -208,11 +223,14 @@ troubleshooting are in [SETUP.md](SETUP.md).
 - `app.py`: starts Blendbook (port, browser, tray icon); `paths.py`: where everything lives on each platform
 - `server.py`: local web server and JSON API
 - `rb.py`: rekordbox reader and all the analytics (sessions, insights, suggestions)
+- `ranking.py`: scores what to play next, learns from past sets, and checks itself against them
 - `coach_local.py`: the built-in coach
 - `rb_analysis.py`: energy from rekordbox's analysis files
 - `updates.py`, `diagnostics.py`: the optional version check, and the report behind Copy diagnostics
 - `db.py`: Blendbook's own database (mix log, goals, set plans, recordings), with migrations
 - `mixlog.py`: matches controller blends to rekordbox transitions
+- `phrases.py`: where to mix, from rekordbox's phrase analysis
+- `practice.py`: picks the blends to drill, and scores each try
 - `goals.py`: habit metrics, goal trends and the weekly digest
 - `planner.py`: set builder and the guarded rekordbox playlist export
 - `audio.py`, `recordings.py`: recording analysis, and matching recordings to sets
@@ -221,7 +239,7 @@ troubleshooting are in [SETUP.md](SETUP.md).
 - `online.py`: online catalogs (Apple for songs and previews, MusicBrainz and ListenBrainz for similar artists,
   ReccoBeats for tempo / key / energy)
 - `packaging/`: app builds; `tests/`: unit tests
-- `web/`: the app (`js/live.js`, `js/sessions.js`, `js/insights.js`, `js/charts.js`, `js/midi.js`, `js/learn.js`, `js/listen.js`)
+- `web/`: the app (`js/live.js`, `js/sessions.js`, `js/insights.js`, `js/practice.js`, `js/charts.js`, `js/midi.js`, `js/learn.js`, `js/listen.js`)
 
 ## License
 

@@ -21,7 +21,7 @@ GOOD_URL = updates.RELEASES_PREFIX + "tag/v2.0.0"
 class UpdateTests(unittest.TestCase):
     def test_a_newer_release_is_offered(self):
         self.assertEqual(updates.newer_release({"tag_name": "v2.0.0", "html_url": GOOD_URL}, "1.0.1"),
-                         {"version": "2.0.0", "url": GOOD_URL})
+                         {"version": "2.0.0", "url": GOOD_URL, "download": None})
 
     def test_the_same_or_an_older_release_is_not(self):
         for tag in ("v1.0.1", "v1.0.0", "0.9.9"):

@@ -54,6 +54,6 @@ export function coachBox({ title = "Ask Blendbook", placeholder, quick = [], get
   return h("section", { class: compact ? "" : "card" },
     h("div", { class: "card-head" }, h("h2", {}, title)),
     form,
-    quick.length && h("div", { class: "quick-qs" }, quick.map((q) => h("button", { class: "btn btn-sm", type: "button", onclick: () => ask(q) }, q))),
+    quick.length > 0 && h("div", { class: "quick-qs" }, quick.map((q) => h("button", { class: "btn btn-sm", type: "button", onclick: () => ask(q) }, q))),
     answer);
 }

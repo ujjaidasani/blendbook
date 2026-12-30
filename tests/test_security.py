@@ -67,7 +67,7 @@ class ServerTests(unittest.TestCase):
                                                        track("4", 64.2, "Half"), track("5", 140)]}
         server.library.sessions = []
         server.library._cache = {}
-        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.httpd = server.Server(("127.0.0.1", 0), server.Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
 

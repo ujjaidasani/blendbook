@@ -22,8 +22,13 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
+
 import paths
+import phrases
+import ranking
 import rb_analysis
+from ranking import CLOSE_TEMPO_PCT
 
 logging.getLogger("pyrekordbox").setLevel(logging.ERROR)
 
@@ -49,11 +54,10 @@ LIVE_WINDOW_SEC = 20 * 60
 # ...and only until the last logged track has run out plus this much slack: the next one is logged about a minute
 # after it starts, and a loop or a long outro can hold the old one past its end.
 ENDED_GRACE_SEC = 150
-
-
-# Fewer tempo matches than this and the suggester widens out: open-format DJs change tempo with cuts and echoes.
-MIN_CLOSE_MATCHES = 3
-CLOSE_TEMPO_PCT = 8
+# What a rated blend is worth next to the rest of a suggestion's score, where having played it before is worth 30-40:
+# one that didn't work loses more than its history earned it.
+WORKED_POINTS = 8
+DIDNT_WORK_POINTS = -45
 
 # The same sound goes by many labels ("Hip-Hop/Rap", "Rap", "Trap"), so exact genre text isn't enough to compare tracks.
 GENRE_FAMILIES = {
@@ -118,6 +122,18 @@ def _norm_title(title: str | None) -> str:
     return re.sub(r"\s*-\s*(original mix|remastered.*|radio edit)$", "", t).strip()
 
 
+def _song(track: dict) -> tuple[str, str]:
+    """The same for every copy of a song, whichever service it came from."""
+    return _norm_title(track["title"]), (track["artist"] or "").lower()
+
+
+def _learned_reasons(x, weights) -> list[str]:
+    """What the DJ's own picks added to this suggestion, when it mattered."""
+    pull = dict(zip(ranking.FEATURES, x * weights))
+    said = {"added together": "added around the same time", "same artist": "same artist"}
+    return [text for name, text in said.items() if pull[name] >= 0.25][:1]
+
+
 def _camelot(scale_name: str | None) -> str | None:
     if not scale_name:
         return None
@@ -165,7 +181,12 @@ class RekordboxLibrary:
         self._cache: dict = {}  # derived data, cleared on every reload
         self.online_overlay: dict[str, dict] = {}  # track_id -> key / energy found online (online.py)
         self.online_tracks: dict[str, dict] = {}  # 'web:…' catalog tracks used in plans, not in rekordbox
-        self._energy = rb_analysis.EnergyReader()
+        self._energy = rb_analysis.EnergyReader(CACHE_DIR / "energy_cache.json")
+        self.energy_pending = 0  # waveforms being read right now
+        self.learned: dict | None = None  # ranking.learn()'s answer for this history
+        self._learned_from = None
+        self._phrases = phrases.PhraseReader()
+        self.ratings: dict[tuple[str, str], int] = {}  # (from, to) -> 1 worked, -1 didn't: the DJ's latest word
 
     # ---------- loading ----------
 
@@ -198,6 +219,8 @@ class RekordboxLibrary:
 
     def _load(self, mtime: float | tuple) -> None:
         from pyrekordbox.masterdb import MasterDatabase
+        from pyrekordbox.masterdb.models import DjmdHistory, DjmdSongHistory
+        from sqlalchemy import select
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         snap = CACHE_DIR / "master.db"
@@ -213,65 +236,93 @@ class RekordboxLibrary:
 
         db = MasterDatabase(str(snap))
         try:
-            tracks = {}
-            for c in db.get_content().all():
-                key = None
-                try:
-                    key = _camelot(c.Key.ScaleName) if c.Key else None
-                except Exception:
-                    pass
-                tracks[str(c.ID)] = {
-                    "id": str(c.ID),
-                    "title": c.Title or "Untitled",
-                    "artist": c.ArtistName or "Unknown artist",
-                    "bpm": round((c.BPM or 0) / 100, 1) or None,
-                    "key": key,
-                    "rb_key": key,  # rekordbox's own analysis; "key" may be filled in from online data
-                    "key_source": "rekordbox" if key else None,
-                    "analysis_path": c.AnalysisDataPath or None,
-                    "energy": None,
-                    "genre": c.GenreName or None,
-                    "length": int(c.Length or 0) or None,
-                    "source": _source(c.FolderPath),
-                    "stream_id": _stream_id(c.FolderPath),
-                    "rating": int(c.Rating or 0),
-                    "year": c.ReleaseYear or None,
-                    "added": c.StockDate or None,
-                    # rekordbox's bundled sampler sounds and demo tracks aren't music the DJ chose
-                    "is_sample": "/rekordbox/Sampler/" in (c.FolderPath or "") or "/PioneerDJ/Demo Tracks/" in (c.FolderPath or ""),
-                }
-
-            sessions = []
-            for h in db.get_history().all():
-                if h.Attribute != 0:  # 1 = year/month folder
-                    continue
-                songs = sorted(db.get_history_songs(HistoryID=h.ID).all(), key=lambda s: s.TrackNo or 0)
-                plays = []
-                for s in songs:
-                    cid = str(s.ContentID)
-                    if cid not in tracks or not s.created_at:
-                        continue
-                    plays.append({"track_id": cid, "played_at": s.created_at})
-                if not plays:
-                    continue
-                sessions.append({
-                    "id": str(h.ID),
-                    "name": h.Name,
-                    "started_at": plays[0]["played_at"],
-                    "plays": plays,
-                })
+            tracks, sessions = self._read_tracks(db.session), []
+            plays: dict[str, list] = defaultdict(list)
+            for history_id, track_no, content_id, played_at in db.session.execute(
+                    select(DjmdSongHistory.HistoryID, DjmdSongHistory.TrackNo, DjmdSongHistory.ContentID,
+                           DjmdSongHistory.created_at)):
+                if str(content_id) in tracks and played_at:
+                    plays[str(history_id)].append((track_no or 0, {"track_id": str(content_id), "played_at": played_at}))
+            for history_id, name in db.session.execute(
+                    select(DjmdHistory.ID, DjmdHistory.Name).where(DjmdHistory.Attribute == 0)):  # 1 = year/month folder
+                ordered = [p for _, p in sorted(plays.get(str(history_id), []), key=lambda x: x[0])]
+                if ordered:
+                    sessions.append({"id": str(history_id), "name": name, "started_at": ordered[0]["played_at"],
+                                     "plays": ordered})
         finally:
             db.close()
+            db.engine.dispose()  # close() keeps the files open for reuse, and a set reloads this all night
 
         sessions.sort(key=lambda s: s["started_at"])
-        for tid, energy in self._energy.energies(self.rb_dir, tracks).items():
-            tracks[tid].update(energy=energy, energy_source="rekordbox")
+        # only energy already read: a first look at thousands of waveforms takes minutes, and mustn't hold up the library
+        self._apply_energy(tracks, self._energy.energies(self.rb_dir, tracks, read_new=False))
         self._apply_overlay(tracks, self.online_overlay)
         self.tracks = tracks
         self.sessions = sessions
         self._mtime = mtime
         self.loaded_at = datetime.now()
         self._cache = {}
+
+    @staticmethod
+    def _read_tracks(session) -> dict[str, dict]:
+        """Every track, in one query: following each track to its artist, genre and key took a query apiece."""
+        from pyrekordbox.masterdb.models import DjmdArtist, DjmdContent as C, DjmdGenre, DjmdKey
+        from sqlalchemy import select
+
+        rows = session.execute(
+            select(C.ID, C.Title, DjmdArtist.Name, C.BPM, DjmdKey.ScaleName, C.AnalysisDataPath, DjmdGenre.Name, C.Length,
+                   C.FolderPath, C.Rating, C.ReleaseYear, C.StockDate, C.created_at)
+            .outerjoin(DjmdArtist, C.ArtistID == DjmdArtist.ID)
+            .outerjoin(DjmdGenre, C.GenreID == DjmdGenre.ID)
+            .outerjoin(DjmdKey, C.KeyID == DjmdKey.ID))
+        tracks = {}
+        for tid, title, artist, bpm, scale, analysis, genre, length, folder, rating, year, added, created in rows:
+            key = _camelot(scale)
+            tracks[str(tid)] = {
+                "id": str(tid),
+                "title": title or "Untitled",
+                "artist": artist or "Unknown artist",
+                "bpm": round((bpm or 0) / 100, 1) or None,
+                "key": key,
+                "rb_key": key,  # rekordbox's own analysis; "key" may be filled in from online data
+                "key_source": "rekordbox" if key else None,
+                "analysis_path": analysis or None,
+                "energy": None,
+                "genre": genre or None,
+                "length": int(length or 0) or None,
+                "source": _source(folder),
+                "stream_id": _stream_id(folder),
+                "rating": int(rating or 0),
+                "year": year or None,
+                "added": added or None,
+                "added_ts": created.timestamp() if created else None,  # to the second: "added" is only a date
+                # rekordbox's bundled sampler sounds and demo tracks aren't music the DJ chose
+                "is_sample": "/rekordbox/Sampler/" in (folder or "") or "/PioneerDJ/Demo Tracks/" in (folder or ""),
+            }
+        return tracks
+
+    @staticmethod
+    def _apply_energy(tracks: dict, energies: dict[str, float]) -> None:
+        for tid, energy in energies.items():
+            tracks[tid].update(energy=energy, energy_source="rekordbox")
+
+    def read_new_energy(self) -> int:
+        """Read the waveforms rekordbox has analysed since last time, without holding up anything else. Returns how
+        many there were."""
+        tracks = self.tracks
+        new = self._energy.unread(self.rb_dir, tracks)
+        if not new:
+            return 0
+        self.energy_pending = len(new)
+        try:
+            energies = self._energy.energies(self.rb_dir, tracks)
+        finally:
+            self.energy_pending = 0
+        with self._lock:
+            if tracks is self.tracks:  # else the library reloaded meanwhile and has picked these up already
+                self._apply_energy(tracks, energies)
+                self._cache.pop("arrays", None)
+        return len(new)
 
     # ---------- online data (online.py) ----------
 
@@ -297,6 +348,7 @@ class RekordboxLibrary:
                                     "key_source": "online" if t.get("key") else None}
                               for tid, t in online_tracks.items()}
         self._apply_overlay(self.tracks, overlay)
+        self._cache.pop("arrays", None)
 
     def track(self, track_id: str) -> dict | None:
         """A library track, or a catalog track from a plan."""
@@ -549,27 +601,21 @@ class RekordboxLibrary:
 
     # ---------- cross-session insights ----------
 
+    def _history(self) -> ranking.History:
+        if "history" not in self._cache:
+            history = ranking.History()
+            for s in self.sessions:
+                history.add([p["track_id"] for p in s["plays"]])
+            self._cache["history"] = history
+        return self._cache["history"]
+
     def _transition_graph(self) -> dict[str, Counter]:
-        if "graph" in self._cache:
-            return self._cache["graph"]
-        graph: dict[str, Counter] = defaultdict(Counter)
-        for s in self.sessions:
-            ids = [p["track_id"] for p in s["plays"]]
-            for a, b in zip(ids, ids[1:]):
-                if a != b:
-                    graph[a][b] += 1
-        self._cache["graph"] = graph
-        return graph
+        return self._history().after
 
     def _session_sets(self) -> tuple[list[set], Counter]:
         """Track-id set per session, and in how many sessions each track appears."""
-        if "sets" not in self._cache:
-            sets = [{p["track_id"] for p in s["plays"]} for s in self.sessions]
-            counts = Counter()
-            for ids in sets:
-                counts.update(ids)
-            self._cache["sets"] = (sets, counts)
-        return self._cache["sets"]
+        history = self._history()
+        return history.sets, history.counts
 
     def _first_played(self) -> dict[str, datetime]:
         """When each track first appeared in a session. Built once per load: working it out per session made
@@ -582,6 +628,17 @@ class RekordboxLibrary:
             self._cache["first"] = first
         return self._cache["first"]
 
+    def signature_transitions(self, limit: int = 15) -> list[dict]:
+        """Blends played more than once, most played first."""
+        pairs = []
+        for a, nexts in self._transition_graph().items():
+            for b, n in nexts.items():
+                if n >= 2:
+                    pairs.append({"from": self._brief(a), "to": self._brief(b), "count": n,
+                                  "rating": self.ratings.get((a, b))})
+        pairs.sort(key=lambda p: -p["count"])
+        return pairs[:limit]
+
     def insights(self) -> dict:
         play_counts = Counter()
         session_counts = Counter()
@@ -593,7 +650,7 @@ class RekordboxLibrary:
         for s in self.sessions:
             ids = [p["track_id"] for p in s["plays"]]
             play_counts.update(ids)
-            session_counts.update(set(ids))
+            session_counts.update(list(dict.fromkeys(ids)))  # in playing order, so ties always come out the same way
             openers[ids[0]] += 1
             for i in ids:
                 t = self.tracks[i]
@@ -614,14 +671,6 @@ class RekordboxLibrary:
                 "bpm_jumps": summ["stats"]["bpm_jumps"],
             })
 
-        graph = self._transition_graph()
-        pairs = []
-        for a, nexts in graph.items():
-            for b, n in nexts.items():
-                if n >= 2:
-                    pairs.append({"from": self._brief(a), "to": self._brief(b), "count": n})
-        pairs.sort(key=lambda p: -p["count"])
-
         def top_tracks(counter, n=12):
             return [{**self._brief(i), "plays": c, "sessions": session_counts[i], "last_played": last_played.get(i)}
                     for i, c in counter.most_common(n)]
@@ -638,7 +687,7 @@ class RekordboxLibrary:
         dormant = [i for i, c in session_counts.most_common() if c >= 3 and i not in recent][:10]
         # tracks in most of your last 5 sets: the ones you may be leaning on
         recent_sets = self.sessions[-5:]
-        in_recent = Counter(i for s in recent_sets for i in {p["track_id"] for p in s["plays"]})
+        in_recent = Counter(i for s in recent_sets for i in dict.fromkeys(p["track_id"] for p in s["plays"]))
         leaning_on = [(i, c) for i, c in in_recent.most_common() if c >= 3 and not self.tracks[i]["is_sample"]][:10]
 
         durations = [t["duration_sec"] for t in timeline if t["tracks"] >= 3]
@@ -660,7 +709,7 @@ class RekordboxLibrary:
             "top_artists": [{"artist": a, "plays": c} for a, c in artist_counts.most_common(13) if a != "Unknown artist"][:12],
             "top_genres": [{"genre": g, "plays": c} for g, c in genre_counts.most_common(10)],
             "go_to_openers": [{**self._brief(i), "times": c} for i, c in openers.most_common(5) if c >= 2],
-            "signature_transitions": pairs[:15],
+            "signature_transitions": self.signature_transitions(),
             "leaning_on": [{**self._brief(i), "sets": c, "of": len(recent_sets)} for i, c in leaning_on],
             "dormant_favourites": [{**self._brief(i), "sessions": session_counts[i], "last_played": last_played.get(i)} for i in dormant],
             "never_played": [self._brief(t["id"]) | {"added": t["added"]} for t in unplayed[:40]],
@@ -675,7 +724,54 @@ class RekordboxLibrary:
             brief.update(online=True, spotify_url=t.get("spotify_url"), apple_url=t.get("apple_url"))
         return brief
 
+    # ---------- where to mix ----------
+
+    def mix_points(self, track_id: str) -> dict | None:
+        return self._phrases.points(self.rb_dir, self.tracks.get(track_id))
+
+    def blend(self, from_id: str, to_id: str) -> dict | None:
+        """Where to bring one track in over another, from rekordbox's phrases (phrases.blend)."""
+        a, b = self.track(from_id), self.track(to_id)
+        if not a or not b:
+            return None
+        pct = None
+        if a.get("bpm") and b.get("bpm"):
+            pct = min((100 * (b["bpm"] * feel - a["bpm"]) / a["bpm"] for feel in (1, 0.5, 2)), key=abs)
+        return phrases.blend(self.mix_points(from_id), self.mix_points(to_id), pct)
+
+    def with_blends(self, from_id: str, tracks: list[dict]) -> list[dict]:
+        """Adds "mix" to each track that could follow from_id."""
+        for t in tracks:
+            t["mix"] = self.blend(from_id, t["id"])
+        return tracks
+
+    def played_at(self, session_ids: set[str]) -> dict[tuple, dict]:
+        """Every song played in these sets: {song: {"times", "last"}}. By song, so another copy of it counts."""
+        out: dict[tuple, dict] = {}
+        for s in self.sessions:  # oldest first
+            if s["id"] in session_ids:
+                for song in {_song(self.tracks[p["track_id"]]) for p in s["plays"]}:
+                    seen = out.setdefault(song, {"times": 0, "last": None})
+                    seen.update(times=seen["times"] + 1, last=s["started_at"].date().isoformat())
+        return out
+
+    def song(self, track_id: str) -> tuple | None:
+        t = self.track(track_id)
+        return _song(t) if t else None
+
     # ---------- live ----------
+
+    def _still_playing(self, play: dict, now: datetime) -> bool:
+        window = LIVE_WINDOW_SEC
+        length = self.tracks[play["track_id"]].get("length")
+        if length:
+            window = min(window, length + ENDED_GRACE_SEC)
+        return 0 <= (now - play["played_at"]).total_seconds() < window
+
+    def set_running(self) -> bool:
+        """live()'s "active" on its own, without working out any suggestions."""
+        sessions = self.sessions
+        return bool(sessions) and self._still_playing(sessions[-1]["plays"][-1], datetime.now())
 
     def live(self, direction: str = "hold", limit: int = 10) -> dict:
         """Current session state from rekordbox's history, plus ranked next-track suggestions."""
@@ -686,10 +782,7 @@ class RekordboxLibrary:
         now = datetime.now()
         since = (now - last_play["played_at"]).total_seconds()
         current = self.tracks[last_play["track_id"]]
-        window = LIVE_WINDOW_SEC
-        if current.get("length"):
-            window = min(window, current["length"] + ENDED_GRACE_SEC)
-        active = 0 <= since < window
+        active = self._still_playing(last_play, now)
         played_ids = [p["track_id"] for p in session["plays"]]
         played = self._played_tracks(session)
         transitions = self._transitions(played)
@@ -709,14 +802,17 @@ class RekordboxLibrary:
             },
             "now_playing": {
                 **self._brief(current["id"]),
+                "mix_out": self.mix_points(current["id"]),
                 "logged_at": last_play["played_at"].isoformat(timespec="seconds"),
                 "since_logged_sec": int(since),
             },
             "recent": [self._brief(i) for i in reversed(played_ids[-6:-1])],
             "bpm_path": [t["bpm"] for t in played],
+            "learning": bool(self.learned and self.learned["active"]),
             "last_transition": transitions[-1] if transitions else None,
-            "suggestions": self.suggest(current["id"], exclude=set(played_ids), direction=direction,
-                                        recent_genres=[self.tracks[i]["genre"] for i in played_ids[-4:]], limit=limit),
+            "suggestions": self.with_blends(current["id"], self.suggest(
+                current["id"], exclude=set(played_ids), direction=direction,
+                recent_genres=[self.tracks[i]["genre"] for i in played_ids[-4:]], limit=limit)),
         }
 
     def typical_on_deck_sec(self) -> int | None:
@@ -726,32 +822,46 @@ class RekordboxLibrary:
             self._cache["pace"] = int(statistics.median(vals)) if vals else None
         return self._cache["pace"]
 
+    def _arrays(self) -> ranking.LibraryArrays:
+        arrays = self._cache.get("arrays")
+        if arrays is None or arrays.source_tracks is not self.tracks or arrays.size != len(self.tracks):
+            arrays = self._cache["arrays"] = ranking.LibraryArrays(self.tracks, _song, key_relation, same_sound)
+        return arrays
+
+    def learn(self) -> bool:
+        """Learn from every finished set (ranking.learn), if there's a new one. Returns whether it did."""
+        sessions = self.sessions
+        if sessions and (datetime.now() - sessions[-1]["plays"][-1]["played_at"]).total_seconds() < LIVE_WINDOW_SEC:
+            sessions = sessions[:-1]  # still being played
+        key = (str(self.rb_dir), [(s["id"], len(s["plays"])) for s in sessions])
+        if key == self._learned_from:
+            return False
+        self.learned = ranking.learn(self._arrays(), self.tracks, sessions)
+        self._learned_from = key
+        return True
+
+    def suggestion_check(self) -> dict | None:
+        """How the suggestions did on your own recent sets, for Insights. None until there's enough to say."""
+        r = self.learned
+        if not r or r["checked"] < ranking.MIN_CHECKED:
+            return None
+        return {"picks": r["checked"], "sets": r["checked_sets"], "shown": r["shown"], "learning": r["active"],
+                "found": r["found_learned"] if r["active"] else r["found_standard"],
+                "found_standard": r["found_standard"], "loaded_mid_set": r["loaded_mid_set"]}
+
     def suggest(self, current_id: str, exclude: set | None = None, direction: str = "hold",
                 recent_genres: list | None = None, limit: int = 10, target_bpm: float | None = None) -> list[dict]:
         """Rank library tracks as the next track after current_id.
 
         Uses only real signals: tempo distance (with an energy direction), key compatibility when
         both keys are known, genre continuity, and the user's own history of what they've played
-        after this track before.
+        after this track before. Live's suggestions add what the DJ's past sets taught it (ranking.learn); the planner,
+        which sets a target tempo, uses the standard score.
         """
-        exclude = exclude or set()
         cur = self.track(current_id)
         if not cur:
             return []
-        graph = self._transition_graph()
-        after_cur = graph.get(current_id, Counter())
-        # what follows tracks that follow cur — second-degree "you like this flow"
-        second = Counter()
-        for b, n in after_cur.items():
-            for c, m in graph.get(b, {}).items():
-                second[c] += n * m
-        sets, session_counts = self._session_sets()
-        together = Counter()  # sets where a track appeared alongside the current one
-        for ids in sets:
-            if current_id in ids:
-                together.update(ids)
-        recent_genres = [g for g in (recent_genres or []) if g]
-
+        lib = self._arrays()
         target = target_bpm or cur["bpm"] or 0
         if target_bpm:
             pass  # the planner sets the tempo itself
@@ -760,126 +870,84 @@ class RekordboxLibrary:
         elif direction == "down":
             target *= 0.98
 
-        # a library has many tracks but few genres and keys: work each one out once per call
-        genre_fit: dict[str | None, tuple[int, str | None]] = {}
-        key_fit: dict[str | None, str | None] = {}
+        history = self._history()
+        nearby = self._cache.setdefault("around", {})  # the planner asks about the same track many times over
+        if current_id not in nearby:
+            nearby[current_id] = history.around(current_id)
+        around = nearby[current_id]
+        if "played" not in self._cache or len(self._cache["played"]) != len(lib.tracks):
+            self._cache["played"] = ranking._column(lib, history.counts)
+        played = self._cache["played"]
 
-        def fit_genre(genre: str | None) -> tuple[int, str | None]:
-            if genre not in genre_fit:
-                if cur["genre"] and genre == cur["genre"]:
-                    genre_fit[genre] = (12, f"same genre ({genre})")
-                elif same_sound(cur["genre"], genre):
-                    genre_fit[genre] = (9, f"same sound ({genre})")
-                elif any(same_sound(genre, g) for g in recent_genres):
-                    genre_fit[genre] = (6, None)
-                else:
-                    genre_fit[genre] = (0, None)
-            return genre_fit[genre]
+        pct, feel = lib.tempo_gap(target)
+        recent_genres = [g for g in (recent_genres or []) if g]
+        score = ranking.base_scores(lib, cur, target, pct, feel, direction, recent_genres, around, played)
+        learned = self.learned if self.learned and self.learned["active"] and not target_bpm else None
+        x = None
+        if learned:
+            x = ranking.features(lib, cur, pct, score, around, played)
+            score = ranking.corrected(x, learned["weights"])
+        rated = {to: r for (frm, to), r in self.ratings.items() if frm == current_id}
+        for tid, r in rated.items():
+            if tid in lib.row:
+                score[lib.row[tid]] += WORKED_POINTS if r > 0 else DIDNT_WORK_POINTS
 
-        def judge(t: dict, pct: float, feel: float, explain: bool) -> tuple[float, str | None, list[str]]:
-            """Score t as the next track. The reasons are worded only when asked for: wording them for every track
-            made set plans slow in big libraries."""
-            tid = t["id"]
-            score = 40 * max(0.0, 1 - abs(pct) / CLOSE_TEMPO_PCT)
-            if target and direction == "up" and t["bpm"] * feel > cur["bpm"]:
-                score += 6
-            if target and direction == "down" and t["bpm"] * feel < cur["bpm"]:
-                score += 6
-            if t.get("rb_key") not in key_fit:
-                key_fit[t.get("rb_key")] = key_relation(cur.get("rb_key"), t.get("rb_key"))
-            rel = key_fit[t.get("rb_key")]
-            if rel in ("same", "relative", "adjacent"):
-                score += 15
-            elif rel == "boost":
-                score += 6
-            elif rel == "clash":
-                score -= 12
-            genre_bonus, genre_why = fit_genre(t["genre"])
-            score += genre_bonus
-            n_after, n_second, n_together = after_cur.get(tid, 0), second.get(tid, 0), together.get(tid, 0)
-            if n_after:
-                score += 25 + 5 * min(n_after, 3)
-            elif n_second:
-                score += min(12, 4 * n_second)
-            elif n_together:
-                score += min(9, 3 * n_together)
-            # exact tempo matches edge out near ones when everything else ties
-            score -= abs(pct) * 0.5
-            sc = session_counts.get(tid, 0)
-            if sc == 0:
-                score += 4
-            elif sc >= 5:
-                score -= 4  # nudge away from crutch tracks
-            if not explain:
-                return score, rel, []
+        allowed = np.ones(len(lib.tracks), dtype=bool)
+        for tid in {current_id, *(exclude or ())}:
+            if tid in lib.row:
+                allowed[lib.row[tid]] = False
+        out = []
+        for points, i in ranking.top(lib, score, ranking.in_reach(pct, allowed), limit, _song(cur)):
+            t = lib.tracks[i]
+            rel = key_relation(cur.get("rb_key"), t.get("rb_key"))
+            extra = _learned_reasons(x[i], learned["weights"]) if learned else []
+            out.append({**self._brief(t["id"]), "score": points, "bpm_delta_pct": round(float(pct[i]), 1),
+                        "key_relation": rel, "times_played": history.counts.get(t["id"], 0),
+                        "reasons": self._reasons(cur, t, target, float(pct[i]), float(feel[i]), rel, recent_genres,
+                                                 around, history.counts.get(t["id"], 0), extra, rated.get(t["id"]))})
+        return out
 
-            # a 75 BPM track after a 150 one is a match, but say so: it blends on every other beat
-            bpm_txt = f"{t['bpm']:g} BPM" if feel == 1 else \
-                f"{t['bpm']:g} BPM ({'double' if feel == 0.5 else 'half'}-time, feels like {round(t['bpm'] * feel, 1):g})"
-            if not target:
-                reasons = [f"{bpm_txt} (this track has no BPM, so go by ear)"]
-            elif abs(pct) <= 2:
-                reasons = [f"{bpm_txt}, easy blend"]
-            elif abs(pct) <= 5:
-                reasons = [f"{bpm_txt} ({pct:+.0f}%)"]
-            elif abs(pct) <= CLOSE_TEMPO_PCT:
-                reasons = [f"{bpm_txt}, needs a pitch ride ({pct:+.0f}%)"]
-            else:
-                reasons = [f"{bpm_txt}, big tempo change ({pct:+.0f}%): cut or echo out"]
-            if rel in ("same", "relative", "adjacent"):
-                reasons.append(f"harmonic ({cur['key']}→{t['key']})")
-            elif rel == "boost":
-                reasons.append(f"energy key lift ({cur['key']}→{t['key']})")
-            if genre_why:
-                reasons.append(genre_why)
-            if n_after:
-                reasons.insert(0, f"you've played this after it {n_after}×")
-            elif n_second:
-                reasons.append("fits a flow you've used before")
-            elif n_together:
-                reasons.append(f"in {n_together} of your sets with this track")
-            if sc == 0:
-                reasons.append("never played out yet")
-            if rel == "clash":  # a warning, so it must survive the 3-reason cut
-                reasons.insert(min(2, len(reasons)), f"key clash ({cur['key']}→{t['key']})")
-            return score, rel, reasons[:3]
-
-        def rank(max_pct: float | None) -> list[tuple]:
-            scored = []
-            for t in self.tracks.values():
-                if t["id"] in exclude or t["id"] == current_id or t["is_sample"] or not t["bpm"]:
-                    continue
-                pct, feel = 0.0, 1.0
-                if target:  # no tempo to go on (the playing track has no BPM): rank on everything else
-                    pct = 100 * (t["bpm"] - target) / target
-                    # also allow half/double time matches
-                    for mult in (0.5, 2.0):
-                        alt = 100 * (t["bpm"] * mult - target) / target
-                        if abs(alt) < abs(pct):
-                            pct, feel = alt, mult
-                if max_pct is not None and abs(pct) > max_pct:
-                    continue
-                score, _, _ = judge(t, pct, feel, explain=False)
-                scored.append((round(score, 1), t, pct, feel))
-            return scored
-
-        scored = rank(CLOSE_TEMPO_PCT)
-        if len(scored) < MIN_CLOSE_MATCHES:
-            scored = rank(None)
-        scored.sort(key=lambda x: -x[0])
-        # the same song is often in the library more than once (an Apple Music and a Spotify copy): keep the best one
-        own = (_norm_title(cur["title"]), (cur["artist"] or "").lower())
-        seen, unique = set(), []
-        for score, t, pct, feel in scored:
-            if len(unique) >= limit:
-                break
-            k = (_norm_title(t["title"]), (t["artist"] or "").lower())
-            if k not in seen and k != own:
-                seen.add(k)
-                _, rel, reasons = judge(t, pct, feel, explain=True)
-                unique.append({**self._brief(t["id"]), "score": score, "bpm_delta_pct": round(pct, 1),
-                               "key_relation": rel, "times_played": session_counts.get(t["id"], 0), "reasons": reasons})
-        return unique
+    @staticmethod
+    def _reasons(cur: dict, t: dict, target: float, pct: float, feel: float, rel: str | None, recent_genres: list,
+                 around: tuple[Counter, Counter, Counter], sets_played: int, extra: list[str],
+                 rating: int | None = None) -> list[str]:
+        """Up to three reasons, in the words a DJ would use."""
+        # a 75 BPM track after a 150 one is a match, but say so: it blends on every other beat
+        bpm_txt = f"{t['bpm']:g} BPM" if feel == 1 else \
+            f"{t['bpm']:g} BPM ({'double' if feel == 0.5 else 'half'}-time, feels like {round(t['bpm'] * feel, 1):g})"
+        if not target:
+            reasons = [f"{bpm_txt} (this track has no BPM, so go by ear)"]
+        elif abs(pct) <= 2:
+            reasons = [f"{bpm_txt}, easy blend"]
+        elif abs(pct) <= 5:
+            reasons = [f"{bpm_txt} ({pct:+.0f}%)"]
+        elif abs(pct) <= CLOSE_TEMPO_PCT:
+            reasons = [f"{bpm_txt}, needs a pitch ride ({pct:+.0f}%)"]
+        else:
+            reasons = [f"{bpm_txt}, big tempo change ({pct:+.0f}%): cut or echo out"]
+        if rel in ("same", "relative", "adjacent"):
+            reasons.append(f"harmonic ({cur['key']}→{t['key']})")
+        elif rel == "boost":
+            reasons.append(f"energy key lift ({cur['key']}→{t['key']})")
+        reasons += extra
+        if cur["genre"] and t["genre"] == cur["genre"]:
+            reasons.append(f"same genre ({t['genre']})")
+        elif same_sound(cur["genre"], t["genre"]):
+            reasons.append(f"same sound ({t['genre']})")
+        n_after, n_second, n_together = (c.get(t["id"], 0) for c in around)
+        if rating:
+            reasons.insert(0, "you said this blend worked" if rating > 0 else "you said this blend didn't work")
+        elif n_after:
+            reasons.insert(0, f"you've played this after it {n_after}×")
+        elif n_second:
+            reasons.append("fits a flow you've used before")
+        elif n_together:
+            reasons.append(f"in {n_together} of your sets with this track")
+        if sets_played == 0:
+            reasons.append("never played out yet")
+        if rel == "clash":  # a warning, so it must survive the 3-reason cut
+            reasons.insert(min(2, len(reasons)), f"key clash ({cur['key']}→{t['key']})")
+        return reasons[:3]
 
     def use_folder(self, folder: Path) -> None:
         """Read the library from this folder from now on. The old one stays up until the new one has loaded: pages

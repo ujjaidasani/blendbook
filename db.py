@@ -115,6 +115,33 @@ MIGRATIONS = [
     UPDATE online_tracks SET data = json_remove(data, '$.deezer_id', '$.deezer_url') WHERE json_valid(data);
     DELETE FROM online_cache WHERE key LIKE 'https://api.deezer.com/%';
     """,
+    # 5: what the DJ says about their own sets: which blends worked, where they played, and practice tries
+    """
+    CREATE TABLE blend_ratings (
+        session_id TEXT NOT NULL,          -- rekordbox history id
+        from_id TEXT NOT NULL,             -- rekordbox content ids
+        to_id TEXT NOT NULL,
+        rating INTEGER NOT NULL,           -- 1 worked, -1 didn't
+        rated_at INTEGER NOT NULL,         -- ms since epoch
+        PRIMARY KEY (session_id, from_id, to_id)
+    );
+    CREATE TABLE set_venues (
+        session_id TEXT PRIMARY KEY,
+        venue TEXT NOT NULL
+    );
+    CREATE TABLE practice_attempts (
+        id INTEGER PRIMARY KEY,
+        from_id TEXT NOT NULL,
+        to_id TEXT NOT NULL,
+        ts INTEGER NOT NULL,               -- ms since epoch
+        ok INTEGER NOT NULL,
+        source TEXT NOT NULL,              -- 'controller' or 'self'
+        duration_sec REAL,
+        bass_overlap_sec REAL,
+        eq_moves INTEGER
+    );
+    CREATE INDEX practice_attempts_pair ON practice_attempts(from_id, to_id);
+    """,
 ]
 
 _lock = threading.Lock()
@@ -165,7 +192,7 @@ class Store:
     def __init__(self, path: Path | None = None):
         self.path = Path(path or DB_PATH)
         self._local = threading.local()
-        self._all: list[sqlite3.Connection] = []
+        self._all: list[tuple[threading.Thread, sqlite3.Connection]] = []
         self._conns_lock = threading.Lock()  # separate from _lock, which callers may already hold
         _ = self.conn  # create the file and run migrations up front
 
@@ -176,12 +203,17 @@ class Store:
             c = connect(self.path)
             self._local.conn = c
             with self._conns_lock:
-                self._all.append(c)
+                # every request runs on a thread of its own: close what finished ones left open, or a long set runs
+                # out of files (macOS allows an app 256)
+                for thread, old in self._all:
+                    if not thread.is_alive():
+                        old.close()
+                self._all = [(t, o) for t, o in self._all if t.is_alive()] + [(threading.current_thread(), c)]
         return c
 
     def close(self) -> None:
         with self._conns_lock:
-            for c in self._all:
+            for _, c in self._all:
                 c.close()
             self._all.clear()
         self._local = threading.local()
@@ -325,6 +357,56 @@ class Store:
         cols = ", ".join(f"{k} = ?" for k in fields)
         with _lock, self.conn:
             self.conn.execute(f"UPDATE recordings SET {cols} WHERE id = ?", (*fields.values(), rec_id))
+
+    # ---------- what the DJ says about their sets ----------
+
+    def rate_blend(self, session_id: str, from_id: str, to_id: str, rating: int) -> None:
+        """1 worked, -1 didn't, 0 takes the rating back."""
+        with _lock, self.conn:
+            if rating:
+                self.conn.execute("INSERT OR REPLACE INTO blend_ratings VALUES (?,?,?,?,?)",
+                                  (session_id, from_id, to_id, 1 if rating > 0 else -1, int(time.time() * 1000)))
+            else:
+                self.conn.execute("DELETE FROM blend_ratings WHERE session_id = ? AND from_id = ? AND to_id = ?",
+                                  (session_id, from_id, to_id))
+
+    def session_ratings(self, session_id: str) -> dict[tuple[str, str], int]:
+        return {(r["from_id"], r["to_id"]): r["rating"] for r in self.conn.execute(
+            "SELECT * FROM blend_ratings WHERE session_id = ?", (session_id,))}
+
+    def blend_ratings(self) -> dict[tuple[str, str], int]:
+        """The latest word on every blend that's been rated."""
+        return {(r["from_id"], r["to_id"]): r["rating"] for r in self.conn.execute(
+            "SELECT * FROM blend_ratings ORDER BY rated_at")}
+
+    def set_venue(self, session_id: str, venue: str) -> str:
+        """Returns the name it was saved under: "fabric" joins an existing "Fabric"."""
+        with _lock, self.conn:
+            if not venue:
+                self.conn.execute("DELETE FROM set_venues WHERE session_id = ?", (session_id,))
+                return ""
+            known = next((v for s, v in self.venues().items() if s != session_id and v.casefold() == venue.casefold()), venue)
+            self.conn.execute("INSERT OR REPLACE INTO set_venues VALUES (?,?)", (session_id, known))
+            return known
+
+    def venues(self) -> dict[str, str]:
+        """Session id -> where it was played."""
+        return {r["session_id"]: r["venue"] for r in self.conn.execute("SELECT * FROM set_venues")}
+
+    def add_attempt(self, from_id: str, to_id: str, ok: bool, source: str, duration_sec: float | None = None,
+                    bass_overlap_sec: float | None = None, eq_moves: int | None = None) -> int:
+        with _lock, self.conn:
+            return self.conn.execute(
+                "INSERT INTO practice_attempts (from_id, to_id, ts, ok, source, duration_sec, bass_overlap_sec, eq_moves) "
+                "VALUES (?,?,?,?,?,?,?,?)", (from_id, to_id, int(time.time() * 1000), int(ok), source, duration_sec,
+                                            bass_overlap_sec, eq_moves)).lastrowid
+
+    def delete_attempt(self, attempt_id: int) -> bool:
+        with _lock, self.conn:
+            return bool(self.conn.execute("DELETE FROM practice_attempts WHERE id = ?", (attempt_id,)).rowcount)
+
+    def attempts(self) -> list[dict]:
+        return [dict(r) for r in self.conn.execute("SELECT * FROM practice_attempts ORDER BY ts, id")]
 
     # ---------- online catalogs ----------
 

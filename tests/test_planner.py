@@ -2,9 +2,11 @@
 first points the database at its throwaway copy, never .cache/blendbook.db."""
 
 import statistics
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -95,6 +97,13 @@ class PlanEnergyTests(unittest.TestCase):
         first, last = thirds(blind_energies)
         self.assertLess(last - first, 0.1, blind_energies)
 
+    def test_a_lock_that_cant_be_kept_doesnt_cut_the_plan_short(self):
+        lib = library(ladder())
+        for locked in ({"4": "open"}, {"2": "t3-0.6", "5": "t3-0.6"}):  # the opener again; one track twice
+            plan = planner.plan_set(lib, "open", 8, "build", locked=locked)
+            ids = [t["id"] for t in plan["tracks"]]
+            self.assertEqual((len(ids), len(set(ids)), plan["warnings"]), (8, 8, []))
+
     def test_cooldown_plan_energy_falls(self):
         lib = library(ladder())
         lib.tracks["open"].update(bpm=130, energy=0.75)  # the ladder covers a cool-down's tempo from 130
@@ -138,6 +147,16 @@ class PlanEnergyTests(unittest.TestCase):
         plan = planner.plan_set(lib, "open", 3, "warmup")
         self.assertEqual(plan["tracks"][1]["id"], "habit")
         self.assertFalse(ENERGY_REASONS & set(plan["tracks"][1]["reasons"]), plan["tracks"][1]["reasons"])
+
+
+class ExportGuardTests(unittest.TestCase):
+    def test_no_answer_about_rekordbox_counts_as_open(self):
+        with (mock.patch("pyrekordbox.utils.get_rekordbox_pid", return_value=0), mock.patch.object(planner, "backup") as backup,
+              mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("pgrep", 5))):
+            self.assertTrue(planner.rekordbox_running())
+            with self.assertRaisesRegex(RuntimeError, "Close rekordbox"):
+                planner.export_playlist(Path("/nonexistent"), "Tonight", ["1"])
+            backup.assert_not_called()
 
 
 if __name__ == "__main__":

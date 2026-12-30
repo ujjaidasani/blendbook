@@ -105,6 +105,42 @@ export function fmtKey(t) {
   return t.key_source === "online" || t.online ? `≈${t.key}` : t.key;
 }
 
+const deckClock = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
+
+/** Where to mix, in one line. Without `start` when the page already says when to bring the next track in. */
+export function mixLine(mix, { start = true } = {}) {
+  if (!mix) return null;
+  const bits = mix.cut_sec != null ? [`cut at ${deckClock(mix.cut_sec)}`] : [
+    start && mix.start_sec != null && `bring in ${deckClock(mix.start_sec)} into the track before`,
+    mix.swap_sec != null && `swap the bass at ${deckClock(mix.swap_sec)}`,
+    mix.drop_bars && `first drop ${mix.drop_bars} bars in`,
+  ].filter(Boolean);
+  if (!bits.length) return null;
+  const line = bits.join(" · ");
+  return h("div", { class: "mix-line", title: mix.text }, line[0].toUpperCase() + line.slice(1));
+}
+
+/** "Worked" / "Didn't work" for one blend. Pressing the one that's on takes it back. */
+export function rateBlend({ session_id, from, to, rating, onRated }) {
+  let now = rating || 0;
+  const make = (value, label) => h("button", { class: "btn btn-sm", type: "button", "aria-pressed": String(now === value),
+    "aria-label": `${label}: ${from.title} into ${to.title}`,
+    onclick: async (e) => {
+      e.stopPropagation();
+      const next = now === value ? 0 : value;
+      const before = now;
+      show(next); // straight away: put it back only if saving fails
+      try {
+        await postJSON("/api/blends/rate", { session_id, from_id: from.id, to_id: to.id, rating: next });
+        onRated?.(next || null);
+      } catch (ex) { show(before); err.textContent = ex.message; }
+    } }, label);
+  const err = h("span", { class: "small", style: { color: "var(--bad)" }, role: "alert" });
+  const buttons = [[1, make(1, "Worked")], [-1, make(-1, "Didn't work")]];
+  function show(v) { now = v; err.textContent = ""; buttons.forEach(([value, b]) => b.setAttribute("aria-pressed", String(value === v))); }
+  return h("div", { class: "rate", role: "group", "aria-label": "Did this blend work?" }, buttons.map(([, b]) => b), err);
+}
+
 export function trackLine(t, extra) {
   return h("div", { class: "track-line" },
     h("div", { class: "track-title" }, t.title),

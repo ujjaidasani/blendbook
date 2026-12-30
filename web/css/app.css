@@ -111,7 +111,7 @@ main { padding: var(--s-5) var(--s-4) var(--s-7); max-width: 1320px; margin: 0 a
 .btn-quiet:hover { background: var(--surface-2); color: var(--fg); }
 .btn-sm { padding: 5px 10px; font-size: 0.82rem; border-radius: 8px; }
 .btn.recording { background: var(--bad); border-color: transparent; color: #fff; }
-@media (pointer: coarse) { .btn-sm, .segmented button, .tabs a { min-height: 44px; } .preview-btn { min-width: 44px; } }
+@media (pointer: coarse) { .btn-sm, .drill-actions .btn, .segmented button, .tabs a { min-height: 44px; } .tabs a { display: flex; align-items: center; justify-content: center; } .preview-btn { min-width: 44px; } }
 
 .segmented { display: inline-flex; flex-wrap: wrap; max-width: 100%; padding: 3px; background: var(--surface-2); border-radius: 10px; border: 1px solid var(--line); }
 .segmented button {
@@ -148,6 +148,11 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); 
 .stat-value { font: 650 1.35rem/1.1 var(--font-display); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
 .stat-label { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
 .stat-sub { font-size: 0.75rem; color: var(--fg-2); margin-top: 2px; }
+.check { display: flex; align-items: center; gap: var(--s-5); }
+.check-value { font: 650 2.5rem/1 var(--font-display); letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.check-text { display: grid; gap: var(--s-1); max-width: 62ch; text-wrap: pretty; }
+.setup .skeleton { height: 64px; margin-top: var(--s-4); }
+@media (max-width: 520px) { .check { flex-direction: column; align-items: flex-start; gap: var(--s-3); } }
 
 .track-line { min-width: 0; }
 .track-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -306,6 +311,17 @@ dialog.sheet[open]::backdrop { opacity: 1; }
 .about-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); margin-top: var(--s-3); }
 a.btn { text-decoration: none; }
 
+/* a newer Blendbook: the question, then the steps, in the same sheet */
+.update-sheet { width: min(440px, calc(100vw - 32px)); }
+.update-sheet:focus, .update-sheet h2:focus { outline: none; }  /* focused by script, to be read out; nothing to press */
+.update-sheet h2 { margin-bottom: var(--s-2); }
+@media (pointer: coarse) { .update-sheet .btn { min-height: 44px; } .update-new { display: inline-block; padding: 12px 0; margin: -12px 0; } }
+.update-text { color: var(--fg-2); }
+.update-text + .update-text, .key-steps + .update-text { margin-top: var(--s-3); }
+.update-text a { color: var(--accent); }
+.update-sheet li { min-width: 0; }  /* a long command scrolls in its box instead of widening the list */
+.commands { margin: var(--s-2) 0; padding: var(--s-3); border-radius: var(--r-sm); background: var(--surface-2); color: var(--fg); overflow-x: auto; }
+
 /* first run: what to do before rekordbox has anything to show */
 .setup { max-width: 35rem; margin: var(--s-6) auto; padding: var(--s-5); border-radius: var(--r-lg); background: var(--surface); border: 1px solid var(--line); }
 .setup h2 { font: 700 1.35rem/1.2 var(--font-display); letter-spacing: -0.02em; margin-bottom: var(--s-2); }
@@ -385,4 +401,35 @@ input[type="time"] {
 @media (prefers-contrast: more) {
   .energy-meter i:not(.on) { background: var(--line-strong); }
   .energy-col { box-shadow: inset 0 0 0 1px var(--line-strong); }
+}
+
+/* ---------- where to mix, rating a blend, practice ---------- */
+.mix-line { font-size: 0.82rem; color: var(--fg-2); font-variant-numeric: tabular-nums; margin-top: 2px; }
+.suggestion .mix-line { grid-column: 1 / -1; margin-top: 0; }
+.mix-out { margin-top: var(--s-4); color: var(--fg-2); font-variant-numeric: tabular-nums; }
+.mix-out b { color: var(--fg); }
+.rate { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+td .rate { margin-top: var(--s-2); }
+.rate-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-3); }
+.rate-card .track-line { flex: 1 1 200px; }
+.rated-ok { color: var(--good); }
+.rated-bad { color: var(--warn); }
+.venue-field { max-width: 320px; }
+
+.drill-tracks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-4); }
+.drill-tracks h3 { margin-bottom: 4px; }
+.drill-tracks .track-title { font: 650 1.15rem/1.25 var(--font-display); letter-spacing: -0.015em; white-space: normal; overflow-wrap: anywhere; }
+.text-link { color: var(--accent); text-underline-offset: 2px; }
+.drill-why { margin: var(--s-4) 0 var(--s-3); text-wrap: pretty; }
+.drill-score { display: flex; align-items: center; gap: var(--s-3); margin-top: var(--s-4); font-variant-numeric: tabular-nums; }
+.drill-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); margin-top: var(--s-4); }
+.drill-list .row .track-title { min-width: 0; }
+.drill-list .chip { flex: none; }
+.tries { display: flex; gap: 6px; }
+.tries i { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--line-strong); }
+.tries i.ok { background: var(--good); border-color: var(--good); }
+.tries i.miss { background: linear-gradient(var(--warn), var(--warn)) center / 8px 2px no-repeat; border-color: var(--warn); }
+@media (max-width: 520px) {
+  .drill-tracks { grid-template-columns: minmax(0, 1fr); }
+  .tabs a { padding: 6px 4px; font-size: 0.85rem; }
 }

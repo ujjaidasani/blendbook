@@ -97,7 +97,7 @@ class PhoneServerTests(unittest.TestCase):
         class Handler(phone_mod.PhoneHandler):
             phone = server.phone
 
-        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.httpd = server.Server(("127.0.0.1", 0), Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
         server.phone.tokens.add(TOKEN)
@@ -138,6 +138,16 @@ class PhoneServerTests(unittest.TestCase):
         st, data, _ = self.req("GET", "/api/phone/state", {"X-Blendbook-Token": "guess"})
         self.assertEqual(st, 401)
         self.assertNotIn(b"Warm-up", data)
+
+    def test_a_code_in_other_characters_is_just_a_wrong_code(self):
+        server.phone.code = "123456"
+        self.addCleanup(setattr, server.phone, "code", None)
+        self.addCleanup(setattr, server.phone, "bad_codes", 0)
+        for code in ("１２３４５６", "é", "\ud800"):
+            st, _, _ = self.req("POST", "/api/pair", body=json.dumps({"code": code}))
+            self.assertEqual(st, 403)
+        st, _, _ = self.req("GET", "/api/phone/state", {"X-Blendbook-Token": "é".encode("latin-1")})
+        self.assertEqual(st, 401)
 
     def test_still_read_only(self):
         for path in ("/api/phone/state", "/api/plans", "/api/slot", "/api/mixer-state"):
